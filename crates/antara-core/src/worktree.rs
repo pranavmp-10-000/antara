@@ -1,0 +1,269 @@
+//! The files being worked on. Links are never followed.
+
+use std::fs::{self, Metadata};
+use std::path::{Path, PathBuf};
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use crate::object::Mode;
+use crate::{Error, REPO_DIR, Result, fsutil};
+
+/// Files that CAD and EDA tools write beside a design but that are not part
+/// of it. `.antaraignore` can re-include any of them with `!pattern`.
+const DEFAULT_IGNORES: &[&str] = &[
+    ".git/",
+    ".DS_Store",
+    // KiCad: backups, caches, lock files, local history and autosaves.
+    "*-backups/",
+    "fp-info-cache",
+    "*.lck",
+    ".history/",
+    "_autosave-*",
+    // SolidCraft: previous version, left by every save.
+    "*.bak",
+];
+
+/// User's ignore patterns, in `.gitignore` syntax.
+const IGNORE_FILE: &str = ".antaraignore";
+
+pub(crate) struct Worktree {
+    root: PathBuf,
+    tmp: PathBuf,
+    ignore: Gitignore,
+}
+
+impl Worktree {
+    pub fn open(root: &Path) -> Result<Worktree> {
+        let mut builder = GitignoreBuilder::new(root);
+        let bad = |e: ignore::Error| Error::Invalid(format!("{IGNORE_FILE}: {e}"));
+        for pattern in DEFAULT_IGNORES {
+            builder.add_line(None, pattern).map_err(bad)?;
+        }
+        let file = root.join(IGNORE_FILE);
+        if file.is_file()
+            && let Some(e) = builder.add(&file)
+        {
+            return Err(bad(e));
+        }
+        let ignore = builder.build().map_err(bad)?;
+        let tmp = root.join(REPO_DIR).join("tmp");
+        Ok(Worktree {
+            root: root.to_path_buf(),
+            tmp,
+            ignore,
+        })
+    }
+
+    fn full(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    /// Whether the path or a directory above it matches an ignore pattern.
+    pub fn is_ignored(&self, path: &str) -> bool {
+        let is_dir = self
+            .metadata(path)
+            .is_ok_and(|m| m.is_some_and(|m| m.is_dir()));
+        self.ignore
+            .matched_path_or_any_parents(path, is_dir)
+            .is_ignore()
+    }
+
+    /// Metadata of a path, or `None` if it does not exist. A path that leads
+    /// through a link does not exist: it lies outside the working copy.
+    pub fn metadata(&self, path: &str) -> Result<Option<Metadata>> {
+        let mut found = None;
+        let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
+        for end in ends {
+            let full = self.full(&path[..end]);
+            match fs::symlink_metadata(&full) {
+                Ok(m) if end == path.len() => found = Some(m),
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(Error::io(&full)(e)),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Mode and content of a file or link; `None` for anything else.
+    pub fn read(&self, path: &str) -> Result<Option<(Mode, Vec<u8>)>> {
+        let Some(meta) = self.metadata(path)? else {
+            return Ok(None);
+        };
+        let full = self.full(path);
+        if meta.is_symlink() {
+            let target = fs::read_link(&full).map_err(Error::io(&full))?;
+            let target = target.into_os_string().into_string();
+            let target = target
+                .map_err(|_| Error::Invalid(format!("{path}: link target is not valid UTF-8")))?;
+            return Ok(Some((Mode::Symlink, target.into_bytes())));
+        }
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        Ok(Some((
+            file_mode(&meta),
+            fs::read(&full).map_err(Error::io(&full))?,
+        )))
+    }
+
+    /// Files at `path` or below it that are not ignored, in no fixed order.
+    /// `path` itself is reported even if it is ignored.
+    pub fn scan(&self, path: &str, out: &mut Vec<String>) -> Result<()> {
+        match self.metadata(path)? {
+            None => Ok(()),
+            Some(m) if m.is_dir() => self.scan_dir(path, out),
+            Some(m) if m.is_file() || m.is_symlink() => {
+                out.push(path.to_owned());
+                Ok(())
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn scan_dir(&self, dir: &str, out: &mut Vec<String>) -> Result<()> {
+        let full = self.full(dir);
+        for entry in fs::read_dir(&full).map_err(Error::io(&full))? {
+            let entry = entry.map_err(Error::io(&full))?;
+            let kind = entry.file_type().map_err(Error::io(entry.path()))?;
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            let path = if dir.is_empty() {
+                lossy.to_string()
+            } else {
+                format!("{dir}/{lossy}")
+            };
+            if lossy.eq_ignore_ascii_case(REPO_DIR)
+                || self.ignore.matched(&path, kind.is_dir()).is_ignore()
+                || !(kind.is_dir() || kind.is_file() || kind.is_symlink())
+            {
+                continue;
+            }
+            if name.to_str().is_none() {
+                return Err(Error::Invalid(format!(
+                    "{path}: file name is not valid UTF-8"
+                )));
+            }
+            if !kind.is_dir() {
+                out.push(path);
+            } else if !entry.path().join(REPO_DIR).is_dir() {
+                self.scan_dir(&path, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a directory holds any file, ignored ones included, for which
+    /// `expendable` is false.
+    pub fn holds_other_files(&self, dir: &str, expendable: &dyn Fn(&str) -> bool) -> Result<bool> {
+        let full = self.full(dir);
+        for entry in fs::read_dir(&full).map_err(Error::io(&full))? {
+            let entry = entry.map_err(Error::io(&full))?;
+            let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+            let is_dir = entry.file_type().map_err(Error::io(entry.path()))?.is_dir();
+            let other = match is_dir {
+                true => self.holds_other_files(&path, expendable)?,
+                false => !expendable(&path),
+            };
+            if other {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Creates or replaces a file. The caller has checked that nothing
+    /// valuable is in the way.
+    pub fn write(&self, path: &str, mode: Mode, content: &[u8]) -> Result<()> {
+        let full = self.full(path);
+        if full.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            remove_empty_dirs(&full)?;
+        }
+        if let Some(dir) = full.parent() {
+            fs::create_dir_all(dir).map_err(Error::io(dir))?;
+        }
+        if mode == Mode::Symlink {
+            return self.write_link(&full, content);
+        }
+        let (temp, mut file) = fsutil::temp_file(&self.tmp)?;
+        let done = std::io::Write::write_all(&mut file, content)
+            .and_then(|()| set_executable(&file, mode == Mode::Executable))
+            .and_then(|()| fs::rename(&temp, &full));
+        if done.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        done.map_err(Error::io(&full))
+    }
+
+    #[cfg(unix)]
+    fn write_link(&self, full: &Path, target: &[u8]) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let (temp, _) = fsutil::temp_file(&self.tmp)?;
+        fs::remove_file(&temp)
+            .and_then(|()| std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), &temp))
+            .and_then(|()| fs::rename(&temp, full))
+            .map_err(Error::io(full))
+    }
+
+    #[cfg(not(unix))]
+    fn write_link(&self, full: &Path, _: &[u8]) -> Result<()> {
+        Err(Error::Invalid(format!(
+            "{}: links need a Unix system",
+            full.display()
+        )))
+    }
+
+    /// Deletes a file and the directories this leaves empty.
+    pub fn remove(&self, path: &str) -> Result<()> {
+        if self.metadata(path)?.is_none_or(|m| m.is_dir()) {
+            return Ok(());
+        }
+        let full = self.full(path);
+        fs::remove_file(&full).map_err(Error::io(&full))?;
+        for dir in full.ancestors().skip(1).take_while(|d| *d != self.root) {
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn remove_empty_dirs(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir).map_err(Error::io(dir))? {
+        remove_empty_dirs(&entry.map_err(Error::io(dir))?.path())?;
+    }
+    fs::remove_dir(dir).map_err(Error::io(dir))
+}
+
+#[cfg(unix)]
+fn file_mode(meta: &Metadata) -> Mode {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o100 != 0 {
+        Mode::Executable
+    } else {
+        Mode::File
+    }
+}
+
+#[cfg(not(unix))]
+fn file_mode(_: &Metadata) -> Mode {
+    Mode::File
+}
+
+#[cfg(unix)]
+fn set_executable(file: &fs::File, executable: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !executable {
+        return Ok(());
+    }
+    let mode = file.metadata()?.permissions().mode();
+    // Give execute wherever the umask left read.
+    file.set_permissions(fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_: &fs::File, _: bool) -> std::io::Result<()> {
+    Ok(())
+}

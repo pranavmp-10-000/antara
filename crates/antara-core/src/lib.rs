@@ -3,5 +3,21 @@
 //! This crate knows nothing about the command line or any CAD/EDA format.
 //! See `docs/ROADMAP.md` for what lands here and when.
 
+pub mod cbor;
+mod error;
+pub mod fsutil;
+mod hash;
+mod index;
+pub mod object;
+pub mod refs;
+pub mod repo;
+pub mod store;
+mod worktree;
+
+pub use error::{Error, Result};
+pub use hash::Hash;
+pub use index::{Index, IndexEntry};
+pub use repo::Repo;
+
 /// Name of the directory that holds a repository's data.
 pub const REPO_DIR: &str = ".antara";

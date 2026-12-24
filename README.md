@@ -2,7 +2,7 @@
 
 Version control for hardware design files: KiCad, SolidCraft and STEP. Antara keeps Git's model (commits, branches, merges, remotes) and adds storage built for large binaries, plus diffs and merges that work on parts, nets and features instead of lines.
 
-**Status: early development.** Only the project skeleton exists; there is nothing to use yet. The [roadmap](docs/ROADMAP.md) lists each phase and how to try it.
+**Status: early development.** Local history works: commit, branch, switch and restore any file. Diffs and merges that understand designs come next; the [roadmap](docs/ROADMAP.md) lists each phase and how to try it. The storage format may still change.
 
 The name is the Kannada word ಅಂತರ (*antara*), meaning difference.
 
@@ -14,6 +14,18 @@ Install [rustup](https://rustup.rs), then:
 cargo run -p antara-cli -- --version
 cargo test --workspace
 ```
+
+## Use
+
+```sh
+antara init
+antara add .
+antara commit -m "first" --author "Asha <asha@example.com>"   # or set ANTARA_AUTHOR
+antara switch -c experiment
+antara status
+```
+
+KiCad backups, caches and lock files are ignored by default. Add your own patterns to `.antaraignore`, in `.gitignore` syntax.
 
 ## Documentation
 

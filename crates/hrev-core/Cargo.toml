@@ -1,0 +1,11 @@
+[package]
+name = "hrev-core"
+description = "Object store, repository and change-record model for Rev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

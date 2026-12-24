@@ -1,0 +1,141 @@
+# Roadmap
+
+Rev is built in ten phases after the skeleton. Each one ends with something you can run on a real project and a gate that must pass before the next phase starts. Phases 1 to 6 are the MVP: a local tool that stores hardware files well and explains what changed.
+
+| Phase | You get | Needs installed | Status |
+| --- | --- | --- | --- |
+| 0. Skeleton | Building binary, CI, branch rules | Rust | Done |
+| 1. Local history | Commit, branch and restore any file | Rust | Next |
+| 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | |
+| 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | |
+| 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | |
+| 5. SolidCraft diff | Parameter and feature diff | SolidCraft | |
+| 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | |
+| 7. KiCad merge | Object-level merge and `resolve` | KiCad 8+ | |
+| 8. SolidCraft merge | Linked conflicts across parts and files | SolidCraft | |
+| 9. Remotes | `serve`, `clone`, `push`, `pull`, shared locks | Rust | |
+| 10. Adoption | Git import, MCP server, releases | varies | |
+
+Phases 3 and 5 only depend on phase 2, so SolidCraft can come before KiCad if that is more useful.
+
+## Phase 1: Local history
+
+**Build:** BLAKE3-addressed blobs, trees and commits, encoded as deterministic CBOR; atomic writes; the index; default ignores. Commands: `init`, `add`, `status`, `commit`, `log`, `show`, `branch`, `switch`, `restore`, `fsck`.
+
+**Try it:**
+
+```sh
+cp -r <a real KiCad project> /tmp/try && cd /tmp/try
+hrev init && hrev add . && hrev commit -m "first"
+hrev switch -c experiment      # edit a file in KiCad, then:
+hrev status && hrev add . && hrev commit -m "edit"
+hrev switch main               # the edit is gone
+hrev switch experiment         # the edit is back
+hrev fsck
+```
+
+**Gate:**
+
+- Every file comes back byte-identical, including empty files, binaries and non-ASCII names.
+- `switch` refuses to overwrite uncommitted work.
+- Killing `hrev` during a commit never leaves a repository that `fsck` rejects.
+- Golden tests pin the hash of each object type.
+
+## Phase 2: Large files
+
+**Build:** FastCDC chunking (64 KB average), zstd, pack files with an index, `gc`, a stat cache so `status` skips unchanged files, `diff --raw`, and a benchmark script.
+
+**Try it:** commit a large STEP file, change a few bytes in the middle, commit again, and compare the size of `.rev/` before and after. Then run the benchmark on your own project.
+
+**Gate:** on three open hardware repositories, checkout is byte-exact and Rev's store is smaller than Git with LFS. Plain packed Git is reported too (see [Changes from the design](#changes-from-the-design)).
+
+## Phase 3: Schematic diff
+
+**Build:** the driver trait and change records; a `.kicad_sch` driver; netlist derivation across hierarchical sheets; severity classes. Commands: `diff`, `diff --json`, `diff --stat`, `diff --agent`, `bom diff`, `context`. `status` gains one-line summaries.
+
+**Try it:** in KiCad, change a resistor value, move a symbol without changing its wiring, and connect one pin to a different net. `hrev diff` should list the value and the net change, and fold the move into the hidden cosmetic count.
+
+**Gate:**
+
+- You review the diffs of 20 real commits and judge them correct.
+- The derived netlist matches `kicad-cli sch export netlist` on every fixture.
+- Every fixture survives parse and write unchanged, including tokens Rev does not know.
+
+## Phase 4: Board diff and history
+
+**Build:** a `.kicad_pcb` driver with per-net routing summaries, zones and rules; `diff --visual` through `kicad-cli`; the history index behind `log --item`, `log --net` and `blame --item`; `index rebuild`.
+
+**Try it:** move a connector and reroute one net, then run `hrev diff`, `hrev diff --visual` and `hrev log --item J1`.
+
+**Gate:** a 20 MB board diffs in under 2 s, or under 200 ms once parsed. Rebuilding the index gives the same answers as before.
+
+## Phase 5: SolidCraft diff
+
+**Build:** per-member chunking of `.sc` archives with byte-exact rebuild and a whole-file fallback; a driver for parameters, the feature timeline, sketches and joints; `diff --geometry` through `solidcraft-cli eval`.
+
+**Try it:** change one parameter, reorder two features, save, and run `hrev diff`. Then save again without editing: the diff should be empty.
+
+**Gate:** every `.sc` fixture is restored byte-exact, and saving without an edit reports no design change. The share of archives that needed the fallback is measured and published.
+
+## Phase 6: STEP diff and locks
+
+**Build:** the assembly tree from product structure; a geometric fingerprint per solid; "no geometric change" detection; local `lock` and `unlock`.
+
+**Try it:** export the same part to STEP twice and diff the two: Rev should report no geometric change. Then make a hole larger, export again, and check the reported volume difference against your CAD tool.
+
+**Gate:** unchanged re-exports from at least two CAD tools report no change, and real edits are never reported as unchanged.
+
+**The MVP ends here.** Use Rev on a real project before starting on merge.
+
+## Phase 7: KiCad merge
+
+**Build:** three-way merge by object and field; direct, delete/modify, linked, order and uniqueness conflicts; `merge`, `merge --abort`, `resolve`; ERC and DRC on the result, reporting only new problems.
+
+**Try it:** on one branch change R12's value, on another move a different part, and merge: it should be clean. Then change R12 to different values on both branches: you should get one conflict that `hrev resolve` settles.
+
+**Gate:**
+
+- Every merged file in the test corpus opens in KiCad.
+- The KiCad rows of the [worked examples](diff-and-merge.md#worked-examples) give the documented results.
+- Merging in either direction finds the same conflicts, and no clean merge loses a change.
+
+## Phase 8: SolidCraft merge
+
+**Build:** merge by feature ID and field; the dependency graph for faces, sketches, parameters and joints, including links between files; rebuild and interference checks on the result.
+
+**Try it:** on one branch change a hole's diameter, on another add a joint to that hole's face. The merge should stop with one linked conflict that names both changes.
+
+**Gate:** all SolidCraft and STEP worked examples pass, and every merged design opens and evaluates in SolidCraft.
+
+## Phase 9: Remotes
+
+**Build:** `serve` over HTTP with authentication; `clone`, `fetch`, `push`, `pull`; content fetched on demand; an S3 backend; locks held on the server.
+
+**Try it:** run `hrev serve` on one machine, clone from another, and push from both. The second push should be refused until you pull. Lock a STEP file on one machine and check that the other cannot push a change to it.
+
+**Gate:** cloning a 5 GB repository fetches under 5% of its content before checkout, and an interrupted push never damages the remote.
+
+## Phase 10: Adoption
+
+`import git` with LFS support, `mcp` for AI agents, and `release` with generated fabrication files. Later: `apply` for agent edits, a KiCad plugin, a web viewer and a public driver API. This order should follow what people ask for after the MVP.
+
+## Changes from the design
+
+Checks made on 2026-12-25 changed some details of the [design](design.md):
+
+- **Smaller phases.** The design's six phases are split so that each can be tested on its own. `branch` moves from the merge phase to phase 1, because `switch` needs it. `blame --item` moves up to phase 4, where its index is built.
+- **Benchmark against plain Git too.** The design says Git stores every version whole. That is true of loose objects and LFS, but packed Git stores deltas and may do well on KiCad text. The benchmark therefore reports both, even if Git wins.
+- **STEP without OpenCascade, if possible.** `solidcraft-cli eval` accepts STEP files, so phase 6 starts by testing whether its measurements are enough for fingerprints. OpenCascade adds a C++ build and an LGPL dependency, so it is the fallback.
+- **KiCad 8 or newer.** ERC and DRC from the command line need it. Ubuntu 24.04 packages version 7, so use the KiCad PPA.
+- **Exact `.sc` rebuild is uncertain.** It depends on reproducing the compression SolidCraft used, which can change between its releases. Saved caches inside the archive also have to be stored, because checkout must be byte-exact. Phase 5 measures both costs.
+- **SolidCraft backups.** Saving leaves a `.bak` file, so it joins the default ignores.
+
+## Open decisions
+
+| Decision | Needed by | Current lean |
+| --- | --- | --- |
+| Use the `kiutils_kicad` crate or write a parser | Phase 3 | Test the crate on the fixtures first; it promises lossless round trips |
+| Merge a schematic and its board as one unit or two | Phase 7 | Two files, plus a sync check |
+| Whether joint offsets count as linked | Phase 8 | Only when the face disappears or its producer changes |
+| Run validation locally or only in CI | Phase 7 | Locally, with a flag to skip |
+| Offer a read-only Git mirror | Phase 10 | Decide from user demand |

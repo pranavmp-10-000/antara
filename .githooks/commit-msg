@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Conventional Commits. The PR title is checked by the same script in CI.
+title="$(head -n1 "$1")"
+[[ "$title" =~ ^(Merge|Revert|fixup!|squash!|amend!)\  ]] && exit 0
+re='^(feat|fix|chore|docs|refactor|test|perf|build|ci|style|revert)(\([a-z0-9._/-]+\))?!?: .+'
+[[ "$title" =~ $re ]] && exit 0
+echo "Not a Conventional Commit: \"$title\"" >&2
+echo "Use <type>(<scope>): <summary>, for example: feat(store): add chunked blobs" >&2
+exit 1

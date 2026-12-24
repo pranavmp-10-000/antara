@@ -1,0 +1,11 @@
+/target/
+/.scratch/
+.env
+.env.*
+*.pem
+*.key
+.idea/
+.vscode/
+.DS_Store
+.claude/settings.local.json
+.claude/worktrees/

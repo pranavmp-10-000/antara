@@ -1,6 +1,6 @@
 [package]
-name = "hrev-core"
-description = "Object store, repository and change-record model for Rev"
+name = "antara-core"
+description = "Object store, repository and change-record model for Antara"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

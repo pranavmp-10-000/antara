@@ -1,6 +1,6 @@
 # Roadmap
 
-Rev is built in ten phases after the skeleton. Each one ends with something you can run on a real project and a gate that must pass before the next phase starts. Phases 1 to 6 are the MVP: a local tool that stores hardware files well and explains what changed.
+Antara is built in ten phases after the skeleton. Each one ends with something you can run on a real project and a gate that must pass before the next phase starts. Phases 1 to 6 are the MVP: a local tool that stores hardware files well and explains what changed.
 
 | Phase | You get | Needs installed | Status |
 | --- | --- | --- | --- |
@@ -26,46 +26,46 @@ Phases 3 and 5 only depend on phase 2, so SolidCraft can come before KiCad if th
 
 ```sh
 cp -r <a real KiCad project> /tmp/try && cd /tmp/try
-hrev init && hrev add . && hrev commit -m "first"
-hrev switch -c experiment      # edit a file in KiCad, then:
-hrev status && hrev add . && hrev commit -m "edit"
-hrev switch main               # the edit is gone
-hrev switch experiment         # the edit is back
-hrev fsck
+antara init && antara add . && antara commit -m "first"
+antara switch -c experiment      # edit a file in KiCad, then:
+antara status && antara add . && antara commit -m "edit"
+antara switch main               # the edit is gone
+antara switch experiment         # the edit is back
+antara fsck
 ```
 
 **Gate:**
 
 - Every file comes back byte-identical, including empty files, binaries and non-ASCII names.
 - `switch` refuses to overwrite uncommitted work.
-- Killing `hrev` during a commit never leaves a repository that `fsck` rejects.
+- Killing `antara` during a commit never leaves a repository that `fsck` rejects.
 - Golden tests pin the hash of each object type.
 
 ## Phase 2: Large files
 
 **Build:** FastCDC chunking (64 KB average), zstd, pack files with an index, `gc`, a stat cache so `status` skips unchanged files, `diff --raw`, and a benchmark script.
 
-**Try it:** commit a large STEP file, change a few bytes in the middle, commit again, and compare the size of `.rev/` before and after. Then run the benchmark on your own project.
+**Try it:** commit a large STEP file, change a few bytes in the middle, commit again, and compare the size of `.antara/` before and after. Then run the benchmark on your own project.
 
-**Gate:** on three open hardware repositories, checkout is byte-exact and Rev's store is smaller than Git with LFS. Plain packed Git is reported too (see [Changes from the design](#changes-from-the-design)).
+**Gate:** on three open hardware repositories, checkout is byte-exact and Antara's store is smaller than Git with LFS. Plain packed Git is reported too (see [Changes from the design](#changes-from-the-design)).
 
 ## Phase 3: Schematic diff
 
 **Build:** the driver trait and change records; a `.kicad_sch` driver; netlist derivation across hierarchical sheets; severity classes. Commands: `diff`, `diff --json`, `diff --stat`, `diff --agent`, `bom diff`, `context`. `status` gains one-line summaries.
 
-**Try it:** in KiCad, change a resistor value, move a symbol without changing its wiring, and connect one pin to a different net. `hrev diff` should list the value and the net change, and fold the move into the hidden cosmetic count.
+**Try it:** in KiCad, change a resistor value, move a symbol without changing its wiring, and connect one pin to a different net. `antara diff` should list the value and the net change, and fold the move into the hidden cosmetic count.
 
 **Gate:**
 
 - You review the diffs of 20 real commits and judge them correct.
 - The derived netlist matches `kicad-cli sch export netlist` on every fixture.
-- Every fixture survives parse and write unchanged, including tokens Rev does not know.
+- Every fixture survives parse and write unchanged, including tokens Antara does not know.
 
 ## Phase 4: Board diff and history
 
 **Build:** a `.kicad_pcb` driver with per-net routing summaries, zones and rules; `diff --visual` through `kicad-cli`; the history index behind `log --item`, `log --net` and `blame --item`; `index rebuild`.
 
-**Try it:** move a connector and reroute one net, then run `hrev diff`, `hrev diff --visual` and `hrev log --item J1`.
+**Try it:** move a connector and reroute one net, then run `antara diff`, `antara diff --visual` and `antara log --item J1`.
 
 **Gate:** a 20 MB board diffs in under 2 s, or under 200 ms once parsed. Rebuilding the index gives the same answers as before.
 
@@ -73,7 +73,7 @@ hrev fsck
 
 **Build:** per-member chunking of `.sc` archives with byte-exact rebuild and a whole-file fallback; a driver for parameters, the feature timeline, sketches and joints; `diff --geometry` through `solidcraft-cli eval`.
 
-**Try it:** change one parameter, reorder two features, save, and run `hrev diff`. Then save again without editing: the diff should be empty.
+**Try it:** change one parameter, reorder two features, save, and run `antara diff`. Then save again without editing: the diff should be empty.
 
 **Gate:** every `.sc` fixture is restored byte-exact, and saving without an edit reports no design change. The share of archives that needed the fallback is measured and published.
 
@@ -81,17 +81,17 @@ hrev fsck
 
 **Build:** the assembly tree from product structure; a geometric fingerprint per solid; "no geometric change" detection; local `lock` and `unlock`.
 
-**Try it:** export the same part to STEP twice and diff the two: Rev should report no geometric change. Then make a hole larger, export again, and check the reported volume difference against your CAD tool.
+**Try it:** export the same part to STEP twice and diff the two: Antara should report no geometric change. Then make a hole larger, export again, and check the reported volume difference against your CAD tool.
 
 **Gate:** unchanged re-exports from at least two CAD tools report no change, and real edits are never reported as unchanged.
 
-**The MVP ends here.** Use Rev on a real project before starting on merge.
+**The MVP ends here.** Use Antara on a real project before starting on merge.
 
 ## Phase 7: KiCad merge
 
 **Build:** three-way merge by object and field; direct, delete/modify, linked, order and uniqueness conflicts; `merge`, `merge --abort`, `resolve`; ERC and DRC on the result, reporting only new problems.
 
-**Try it:** on one branch change R12's value, on another move a different part, and merge: it should be clean. Then change R12 to different values on both branches: you should get one conflict that `hrev resolve` settles.
+**Try it:** on one branch change R12's value, on another move a different part, and merge: it should be clean. Then change R12 to different values on both branches: you should get one conflict that `antara resolve` settles.
 
 **Gate:**
 
@@ -111,7 +111,7 @@ hrev fsck
 
 **Build:** `serve` over HTTP with authentication; `clone`, `fetch`, `push`, `pull`; content fetched on demand; an S3 backend; locks held on the server.
 
-**Try it:** run `hrev serve` on one machine, clone from another, and push from both. The second push should be refused until you pull. Lock a STEP file on one machine and check that the other cannot push a change to it.
+**Try it:** run `antara serve` on one machine, clone from another, and push from both. The second push should be refused until you pull. Lock a STEP file on one machine and check that the other cannot push a change to it.
 
 **Gate:** cloning a 5 GB repository fetches under 5% of its content before checkout, and an interrupted push never damages the remote.
 

@@ -1,13 +1,12 @@
-# Rev: diff tracking and merge conflict detection
+# Antara: diff tracking and merge conflict detection
 
-> Design document, copied from the living doc on 2026-12-25. It writes commands as `rev`; the shipped binary is `hrev`.
-> Where [ROADMAP.md](ROADMAP.md) differs from this document, the roadmap wins.
+> Design document, copied from the living doc on 2026-12-25. Where [ROADMAP.md](ROADMAP.md) differs from this document, the roadmap wins.
 
 2026-12-19
 
 ## Overview
 
-Rev tracks changes as edits to named design objects (parts, features, mates, symbols, footprints, nets), not to bytes or lines. It detects merge conflicts from dependencies between those objects, so edits to unrelated parts or sub-assemblies never conflict, and edits to linked objects always do. This document details both mechanisms; storage, commands and the MVP plan are in the [main design doc](design.md).
+Antara tracks changes as edits to named design objects (parts, features, mates, symbols, footprints, nets), not to bytes or lines. It detects merge conflicts from dependencies between those objects, so edits to unrelated parts or sub-assemblies never conflict, and edits to linked objects always do. This document details both mechanisms; storage, commands and the MVP plan are in the [main design doc](design.md).
 
 **Principles**
 
@@ -15,7 +14,7 @@ Rev tracks changes as edits to named design objects (parts, features, mates, sym
 2. **Conflict means dependency, not proximity.** Two changes conflict only if they write the same field, or one writes what the other reads. Being in the same file, part or assembly is not enough.
 3. **Never write a broken file.** A merge produces a file the CAD or EDA tool opens, or it stops with a conflict report. There are no text conflict markers.
 4. **Validate the result.** Every merge is rebuilt and checked; problems that only exist in the combined design are reported as warnings.
-5. **Diff and merge share one model.** The same object model, change records and dependency graph drive `rev diff`, `rev log --item`, `rev blame` and `rev merge`.
+5. **Diff and merge share one model.** The same object model, change records and dependency graph drive `antara diff`, `antara log --item`, `antara blame` and `antara merge`.
 
 **Scope:** KiCad schematic and board, STEP, SolidCraft. Other formats plug in through the same driver interface.
 
@@ -93,7 +92,7 @@ The `reads` field lists the objects this change depends on. Diff ignores it; mer
 
 Storage and presentation are separate, so the stored format can change without changing what users or agents read.
 
-**Stored form:** [deterministic CBOR](https://www.rfc-editor.org/rfc/rfc8949.html) with small integer keys, compressed with zstd. Rev fixes one set of encoding rules so the same record always produces the same bytes and hash. The key registry is a schema file in the repository. Size gains over compressed JSON are to be measured on real diffs in Phase 1.
+**Stored form:** [deterministic CBOR](https://www.rfc-editor.org/rfc/rfc8949.html) with small integer keys, compressed with zstd. Antara fixes one set of encoding rules so the same record always produces the same bytes and hash. The key registry is a schema file in the repository. Size gains over compressed JSON are to be measured on real diffs in Phase 1.
 
 **Shown form:** the compact `--agent` lines for AI agents, grouped text for people, and `--json` for scripts. All are rendered from the records; agents never read the stored bytes.
 
@@ -102,11 +101,11 @@ Storage and presentation are separate, so the stored format can change without c
 1. Every record set carries a schema version.
 2. New fields are optional and take a new key number.
 3. A removed field’s key number is retired and never reused.
-4. Readers keep keys they don’t recognize and write them back, so an older Rev does not erase newer data.
+4. Readers keep keys they don’t recognize and write them back, so an older Antara does not erase newer data.
 5. A change that alters a field’s meaning gets a new key, not a new meaning for an old one.
 6. Committed objects are never rewritten, because that would change their hashes. Readers upgrade old versions in memory.
 
-**What can be rebuilt.** Change records in the history index are derived from the original files, so `rev index rebuild` can regenerate them in a new schema. Merge resolutions recorded in commits cannot be rebuilt, so their schema changes need the most care.
+**What can be rebuilt.** Change records in the history index are derived from the original files, so `antara index rebuild` can regenerate them in a new schema. Merge resolutions recorded in commits cannot be rebuilt, so their schema changes need the most care.
 
 **Alternatives considered**
 
@@ -160,22 +159,22 @@ None
 
 **Flags:** `--all` shows cosmetic and metadata changes; `--json` emits change records for CI and tools; `--visual` writes before, after and overlay images (KiCad via `kicad-cli` SVG export, CAD via an offscreen render); `--raw` falls back to byte or line diff; `--stat` prints counts only.
 
-**History index.** On commit, Rev stores each commit’s change records (compressed, keyed by commit and file). This makes object-level history queries fast without re-parsing old revisions:
+**History index.** On commit, Antara stores each commit’s change records (compressed, keyed by commit and file). This makes object-level history queries fast without re-parsing old revisions:
 
-- `rev log --item J1` lists every commit that changed J1, with the change.
-- `rev log --net USB_D+` lists commits that changed that net’s connectivity or routing.
-- `rev log --feature "USB slot"` follows a CAD feature through renames, because history is keyed by ID.
-- `rev blame board/main.kicad_sch --item R12` shows who last changed each field of R12 (value by Asha, footprint by Ravi).
+- `antara log --item J1` lists every commit that changed J1, with the change.
+- `antara log --net USB_D+` lists commits that changed that net’s connectivity or routing.
+- `antara log --feature "USB slot"` follows a CAD feature through renames, because history is keyed by ID.
+- `antara blame board/main.kicad_sch --item R12` shows who last changed each field of R12 (value by Asha, footprint by Ravi).
 
-The index is derived data: `rev index rebuild` regenerates it, for example after a parser upgrade.
+The index is derived data: `antara index rebuild` regenerates it, for example after a parser upgrade.
 
-**Agent output.** Every diff, log and merge command also renders change records in a compact format for AI agents (`--agent`): one line per change, stable handles such as `J1` or `c1` that can be passed to the next command, summary first with a `more:` line for drill-down, and a `--max-tokens` budget. Conflicts list the exact `rev resolve` commands for each option. The full spec, including `rev context` and the `rev mcp` server, is in the AI agent interface section of the [main design doc](design.md).
+**Agent output.** Every diff, log and merge command also renders change records in a compact format for AI agents (`--agent`): one line per change, stable handles such as `J1` or `c1` that can be passed to the next command, summary first with a `more:` line for drill-down, and a `--max-tokens` budget. Conflicts list the exact `antara resolve` commands for each option. The full spec, including `antara context` and the `antara mcp` server, is in the AI agent interface section of the [main design doc](design.md).
 
 # Part 2: Merge conflict detection
 
 ## Dependency graph
 
-The dependency graph says which objects each object reads. It is what lets Rev tell “unrelated” from “linked”. Nodes are object paths; a directed edge A → B means “A’s result depends on B”. The graph can cross files (a SolidCraft component linked to another design, a STEP assembly referencing part files).
+The dependency graph says which objects each object reads. It is what lets Antara tell “unrelated” from “linked”. Nodes are object paths; a directed edge A → B means “A’s result depends on B”. The graph can cross files (a SolidCraft component linked to another design, a STEP assembly referencing part files).
 
 **Edge types**
 
@@ -245,7 +244,7 @@ Edits to unrelated objects fall straight through to a clean merge; only shared w
 
 ## Conflict types and resolution
 
-Every conflict names both changes, the object they meet at, and the options. Rev never asks the user to edit a design file by hand.
+Every conflict names both changes, the object they meet at, and the options. Antara never asks the user to edit a design file by hand.
 
 | Type | Trigger | Default | Resolution options |
 | --- | --- | --- | --- |
@@ -256,7 +255,7 @@ Every conflict names both changes, the object they meet at, and the options. Rev
 | Uniqueness | Merged result has duplicate references or names | Auto-fix offered | renumber (R21 → R23 on one side), rename |
 | File | Both changed a file with no merge driver (STEP, unknown binary) | Stop | ours or theirs file |
 
-**Conflict state.** An interrupted merge writes `.rev/MERGE` with the conflict list (the change record encoding plus both sides; `rev resolve --list --json` shows it). The working copy gets a valid file built with the default for each conflict (ours, unless configured), so the design still opens in KiCad or SolidCraft for inspection.
+**Conflict state.** An interrupted merge writes `.antara/MERGE` with the conflict list (the change record encoding plus both sides; `antara resolve --list --json` shows it). The working copy gets a valid file built with the default for each conflict (ours, unless configured), so the design still opens in KiCad or SolidCraft for inspection.
 
 **CLI flow**
 
@@ -264,11 +263,11 @@ Every conflict names both changes, the object they meet at, and the options. Rev
 None
 ```
 
-`rev resolve --list` shows remaining conflicts; `rev merge --abort` restores the pre-merge state. Resolution choices are recorded in the merge commit, so `rev show` explains why the result looks the way it does.
+`antara resolve --list` shows remaining conflicts; `antara merge --abort` restores the pre-merge state. Resolution choices are recorded in the merge commit, so `antara show` explains why the result looks the way it does.
 
 ## Post-merge validation
 
-A merge can be clean by the rules above and still produce a design that is wrong as a whole. Rev rebuilds the merged result and reports anything that is new compared with both parents as a merge warning.
+A merge can be clean by the rules above and still produce a design that is wrong as a whole. Antara rebuilds the merged result and reports anything that is new compared with both parents as a merge warning.
 
 | Check | How | Warning example |
 | --- | --- | --- |
@@ -318,11 +317,11 @@ Example 12 shows why normalization matters for formats without merge support: a 
 - **Round-trip:** parse then write every file in a corpus of public KiCad and SolidCraft projects; the result must be byte-identical or differ only in documented normalization.
 - **Merge corpus:** scripted pairs of concurrent edits (the worked examples plus generated ones) with expected outcomes; every merged file must open in `kicad-cli` and `solidcraft-cli`.
 - **Property tests:** merging a branch with itself changes nothing; merge(ours, theirs) and merge(theirs, ours) give the same conflicts; no clean merge loses a change from either side.
-- **Real history replay:** take repos with Git history, replay their actual merges through Rev, and compare conflicts against what humans did.
+- **Real history replay:** take repos with Git history, replay their actual merges through Antara, and compare conflicts against what humans did.
 
 **Open questions**
 
 - Should mate or joint offsets that were computed against a changed face count as linked under `normal`, or only when the face disappears?
-- For STEP assemblies in one file, is part-level merge worth building, or should Rev recommend one file per part?
+- For STEP assemblies in one file, is part-level merge worth building, or should Antara recommend one file per part?
 - Should validation run locally on every merge, or only in CI for large designs where a rebuild takes minutes?
-- How should Rev handle KiCad’s schematic-to-board update step: merge both files independently, or treat them as one unit?
+- How should Antara handle KiCad’s schematic-to-board update step: merge both files independently, or treat them as one unit?

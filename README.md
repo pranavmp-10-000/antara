@@ -1,17 +1,17 @@
-# Rev
+# Antara
 
-Version control for hardware design files: KiCad, SolidCraft and STEP. Rev keeps Git's model (commits, branches, merges, remotes) and adds storage built for large binaries, plus diffs and merges that work on parts, nets and features instead of lines.
+Version control for hardware design files: KiCad, SolidCraft and STEP. Antara keeps Git's model (commits, branches, merges, remotes) and adds storage built for large binaries, plus diffs and merges that work on parts, nets and features instead of lines.
 
 **Status: early development.** Only the project skeleton exists; there is nothing to use yet. The [roadmap](docs/ROADMAP.md) lists each phase and how to try it.
 
-The command is `hrev`, because `rev` is already a standard Unix tool.
+The name is the Kannada word ಅಂತರ (*antara*), meaning difference.
 
 ## Build
 
 Install [rustup](https://rustup.rs), then:
 
 ```sh
-cargo run -p hrev-cli -- --version
+cargo run -p antara-cli -- --version
 cargo test --workspace
 ```
 

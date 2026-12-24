@@ -10,6 +10,17 @@ git config core.hooksPath .githooks
 
 The hooks check formatting and the commit message on commit, and run Clippy and the tests on push.
 
+## Run the checks in Docker
+
+With Docker installed you can run the CI checks on Ubuntu 24.04 without installing Rust:
+
+```sh
+scripts/test.sh          # lint, test and deny
+scripts/test.sh test     # only the tests
+```
+
+The first run builds the image. Build caches stay in the `antara-test-cache-<uid>` Docker volume, and the source is mounted read-only.
+
 ## Branches and pull requests
 
 - `main` only changes through pull requests. GitHub blocks direct pushes, force-pushes and deletion.
@@ -22,9 +33,9 @@ The rules live in `.github/rulesets/`. GitHub does not read these files; after c
 
 ## Code
 
-- Dependencies point one way: `hrev-cli` → format drivers → `hrev-core`. The core never depends on a format or on the terminal.
+- Dependencies point one way: `antara-cli` → format drivers → `antara-core`. The core never depends on a format or on the terminal.
 - Library code returns errors; it does not panic on bad input. `unsafe` is forbidden.
-- Every file Rev parses is untrusted: bound sizes, depth and counts.
+- Every file Antara parses is untrusted: bound sizes, depth and counts.
 - New dependencies need a permissive licence (see `deny.toml`) and a reason in the PR.
 
 ## Stored data

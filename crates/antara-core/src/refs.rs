@@ -104,13 +104,20 @@ impl Refs {
         Ok(())
     }
 
-    /// Lists branches in ascending order of name.
-    pub fn branches(&self) -> Result<Vec<(String, Hash)>> {
+    /// Lists branch names in ascending order.
+    pub fn names(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         list(&self.heads(), "", &mut names)?;
+        // Skips files that are not branches, such as `.DS_Store`.
+        names.retain(|n| check_name(n).is_ok());
         names.sort();
+        Ok(names)
+    }
+
+    /// Lists branches in ascending order of name.
+    pub fn branches(&self) -> Result<Vec<(String, Hash)>> {
         let mut out = Vec::new();
-        for name in names {
+        for name in self.names()? {
             if let Some(hash) = self.branch(&name)? {
                 out.push((name, hash));
             }

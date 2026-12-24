@@ -114,7 +114,7 @@ impl Repo {
         Ok(Repo {
             store: Store::open(&dir),
             refs: Refs::open(&dir),
-            worktree: Worktree::open(root)?,
+            worktree: Worktree::open(root),
             root: root.to_path_buf(),
             dir,
         })
@@ -181,11 +181,11 @@ impl Repo {
         let parts: Option<Vec<&str>> = rest.iter().map(|p| p.to_str()).collect();
         let parts = parts
             .ok_or_else(|| Error::Invalid(format!("{} is not valid UTF-8", path.display())))?;
-        if parts
-            .first()
-            .is_some_and(|p| p.eq_ignore_ascii_case(REPO_DIR))
-        {
+        if parts.iter().any(|p| p.eq_ignore_ascii_case(REPO_DIR)) {
             return Err(Error::Invalid(format!("{REPO_DIR} belongs to Antara")));
+        }
+        if parts.len() > MAX_TREE_DEPTH {
+            return Err(too_deep(path));
         }
         Ok(parts.join("/"))
     }
@@ -335,14 +335,14 @@ impl Repo {
         let _lock = self.lock()?;
         let mut index = self.index()?;
         for path in paths {
-            let named = !path.is_empty() && !index.entries.contains_key(path);
-            if named && !force && self.worktree.is_ignored(path) {
+            let ignored = !path.is_empty() && self.worktree.is_ignored(path)?;
+            if ignored && !force && under(&index.entries, path).next().is_none() {
                 return Err(Error::Refused(format!(
                     "{path} is ignored (use --force to add it)"
                 )));
             }
             let mut found = Vec::new();
-            self.worktree.scan(path, &mut found)?;
+            self.worktree.scan(path, force && ignored, &mut found)?;
             let tracked: Vec<String> = under(&index.entries, path).map(|e| e.0.clone()).collect();
             if found.is_empty() && tracked.is_empty() {
                 let exists = path.is_empty() || self.worktree.metadata(path)?.is_some();
@@ -351,6 +351,9 @@ impl Repo {
                 }
             }
             for path in found.into_iter().chain(tracked).collect::<BTreeSet<_>>() {
+                if path.split('/').count() > MAX_TREE_DEPTH {
+                    return Err(too_deep(Path::new(&path)));
+                }
                 match self.worktree.read(&path)? {
                     None => {
                         index.entries.remove(&path);
@@ -382,7 +385,7 @@ impl Repo {
                 Some(_) => {}
             }
         }
-        self.worktree.scan("", &mut status.untracked)?;
+        self.worktree.scan("", false, &mut status.untracked)?;
         status.untracked.retain(|p| !index.entries.contains_key(p));
         status.untracked.sort();
         Ok(status)
@@ -467,6 +470,42 @@ impl Repo {
             out.push((hash, commit));
         }
         Ok(out)
+    }
+
+    /// Whether a commit changed anything at or below `path`, relative to its
+    /// first parent. Reads only the trees that lead to `path`.
+    pub fn commit_touches(&self, commit: &Commit, path: &str) -> Result<bool> {
+        let old = commit
+            .parents
+            .first()
+            .map(|p| self.store.commit(p))
+            .transpose()?;
+        let old = old
+            .map(|c| self.entry_at(&c.tree, path))
+            .transpose()?
+            .flatten();
+        Ok(old != self.entry_at(&commit.tree, path)?)
+    }
+
+    /// The tree entry at `path`; the empty path is the root itself.
+    fn entry_at(&self, tree: &Hash, path: &str) -> Result<Option<(Mode, Hash)>> {
+        let mut at = (Mode::Dir, *tree);
+        for name in path.split('/').filter(|n| !n.is_empty()) {
+            if at.0 != Mode::Dir {
+                return Ok(None);
+            }
+            match self
+                .store
+                .tree(&at.1)?
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+            {
+                Some(entry) => at = (entry.mode, entry.hash),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(at))
     }
 
     /// Files a commit changed relative to its first parent.
@@ -562,6 +601,15 @@ impl Repo {
             .collect();
         for path in change.iter().filter(|p| target.contains_key(*p)) {
             lost.extend(self.obstacle(path, &removed)?);
+            // Staged files that cannot exist beside `path`, even if they are
+            // no longer in the working copy.
+            let parents = path.match_indices('/').map(|(i, _)| &path[..i]);
+            let above = parents.filter(|p| index.entries.contains_key(*p));
+            let below = under(&index.entries, path)
+                .map(|(p, _)| p.as_str())
+                .filter(|p| p != path);
+            let staged = above.chain(below).filter(|p| !removed.contains(p));
+            lost.extend(staged.map(str::to_owned));
         }
         if !lost.is_empty() {
             let list: Vec<&str> = lost.iter().map(String::as_str).collect();
@@ -571,16 +619,22 @@ impl Repo {
             )));
         }
 
+        // Read everything first: damaged objects or a full disk must not leave
+        // the working copy half switched.
+        let mut prepared = Vec::new();
+        for (path, entry) in change.iter().filter_map(|p| target.get_key_value(p)) {
+            let content = self.store.read_file(&entry.hash)?;
+            prepared.push(self.worktree.prepare(path, entry.mode, &content)?);
+        }
         for path in &removed {
             self.worktree.remove(path)?;
             index.entries.remove(*path);
         }
-        for path in &change {
-            if let Some(entry) = target.get(path) {
-                self.worktree
-                    .write(path, entry.mode, &self.store.read_file(&entry.hash)?)?;
-                index.insert(path, entry.clone());
-            }
+        for file in &prepared {
+            self.worktree.place(file)?;
+        }
+        for (path, entry) in change.iter().filter_map(|p| target.get_key_value(p)) {
+            index.insert(path, entry.clone());
         }
         self.save_index(&index)?;
         self.refs.set_head(head)
@@ -621,8 +675,9 @@ impl Repo {
                     return Err(Error::Refused(format!("{other} is in the way of {path}")));
                 }
                 if self.hash_working(path)?.as_ref() != Some(entry) {
-                    self.worktree
-                        .write(path, entry.mode, &self.store.read_file(&entry.hash)?)?;
+                    let content = self.store.read_file(&entry.hash)?;
+                    let file = self.worktree.prepare(path, entry.mode, &content)?;
+                    self.worktree.place(&file)?;
                 }
                 written.insert(path.clone());
             }
@@ -662,23 +717,22 @@ impl Repo {
     /// index lead to.
     pub fn fsck(&self) -> Result<Fsck> {
         let mut report = Fsck::default();
-        let mut good = HashSet::new();
-        for hash in self.store.list()? {
-            match self.verify(&hash) {
-                Ok(()) => {
-                    good.insert(hash);
-                }
-                Err(e) => report.problems.push(e.to_string()),
+        let mut problems = Vec::new();
+
+        // Read the roots before the objects: a commit made meanwhile then
+        // adds objects this check does not need.
+        let mut todo: Vec<(Hash, Kind, String)> = Vec::new();
+        for name in self.refs.names()? {
+            match self.refs.branch(&name) {
+                Ok(Some(hash)) => todo.push((hash, Kind::Commit, format!("branch {name}"))),
+                Ok(None) => {}
+                Err(e) => problems.push(e.to_string()),
             }
         }
-        report.objects = good.len();
-
-        let mut todo: Vec<(Hash, Kind, String)> = Vec::new();
-        for (name, hash) in self.refs.branches()? {
-            todo.push((hash, Kind::Commit, format!("branch {name}")));
-        }
-        if let Some(hash) = self.head_commit()? {
-            todo.push((hash, Kind::Commit, "HEAD".into()));
+        match self.refs.head() {
+            Ok(Head::Detached(hash)) => todo.push((hash, Kind::Commit, "HEAD".into())),
+            Ok(Head::Branch(_)) => {}
+            Err(e) => problems.push(e.to_string()),
         }
         match self.index() {
             Ok(index) => todo.extend(
@@ -687,8 +741,21 @@ impl Repo {
                     .iter()
                     .map(|(p, e)| (e.hash, Kind::Blob, format!("staged {p}"))),
             ),
-            Err(e) => report.problems.push(e.to_string()),
+            Err(e) => problems.push(e.to_string()),
         }
+
+        let mut good = HashSet::new();
+        for hash in self.store.list()? {
+            match self.verify(&hash) {
+                Ok(()) => {
+                    good.insert(hash);
+                }
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+        report.problems = problems;
+        report.objects = good.len();
+
         let mut seen = HashSet::new();
         while let Some((hash, kind, from)) = todo.pop() {
             if !seen.insert((hash, kind)) {
@@ -770,4 +837,11 @@ pub fn changes(old: &Files, new: &Files) -> Vec<(String, Change)> {
         .into_iter()
         .filter_map(|p| change(p).map(|c| (p.clone(), c)))
         .collect()
+}
+
+fn too_deep(path: &Path) -> Error {
+    let path = path.display();
+    Error::Invalid(format!(
+        "{path} is nested more than {MAX_TREE_DEPTH} directories deep"
+    ))
 }

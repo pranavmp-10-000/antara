@@ -131,12 +131,16 @@ impl Store {
     pub fn list(&self) -> Result<Vec<Hash>> {
         let mut out = Vec::new();
         for dir in read_dir(&self.objects)? {
-            let prefix = dir.file_name().to_string_lossy().into_owned();
-            for file in read_dir(&dir.path())? {
-                let name = format!("{prefix}{}", file.file_name().to_string_lossy());
-                let stray = |_| Error::Corrupt(format!("stray file {}", file.path().display()));
-                out.push(name.parse().map_err(stray)?);
+            // Other files, such as `.DS_Store`, are not ours; skip them.
+            if !dir.path().is_dir() {
+                continue;
             }
+            let prefix = dir.file_name().to_string_lossy().into_owned();
+            let names = read_dir(&dir.path())?;
+            let names = names
+                .iter()
+                .map(|f| f.file_name().to_string_lossy().into_owned());
+            out.extend(names.filter_map(|name| format!("{prefix}{name}").parse::<Hash>().ok()));
         }
         out.sort_unstable();
         Ok(out)

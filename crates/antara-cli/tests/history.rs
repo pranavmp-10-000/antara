@@ -329,3 +329,111 @@ fn killing_a_command_leaves_a_valid_repository() {
     assert_eq!(std::fs::read_dir(s.path(".antara/tmp")).unwrap().count(), 0);
     s.ok(&["fsck"]);
 }
+
+#[test]
+fn add_refuses_what_could_not_be_read_back() {
+    let s = Sandbox::new();
+    s.write("a", "1");
+    s.commit("first");
+    s.ok(&["init", "nested"]);
+    assert!(
+        s.fails(&["add", "nested/.antara/HEAD"])
+            .contains("belongs to Antara")
+    );
+    let deep = "d/".repeat(300) + "f";
+    s.write(&deep, "x");
+    assert!(s.fails(&["add", "."]).contains("nested more than"));
+    s.ok(&["status"]);
+}
+
+#[test]
+fn switch_keeps_staged_files_missing_from_disk() {
+    let s = Sandbox::new();
+    s.write("a", "1");
+    s.commit("first");
+    s.ok(&["switch", "-c", "b"]);
+    s.write("x/y", "2");
+    s.commit("second");
+    s.ok(&["switch", "main"]);
+    s.write("x", "staged");
+    s.ok(&["add", "x"]);
+    std::fs::remove_file(s.path("x")).unwrap();
+    assert!(s.fails(&["switch", "b"]).contains("  x"));
+    s.ok(&["restore", "x"]);
+    assert_eq!(s.read("x"), b"staged");
+}
+
+#[test]
+fn switch_changes_nothing_if_an_object_is_damaged() {
+    let s = Sandbox::new();
+    s.write("a", "1");
+    s.write("gone", "1");
+    s.commit("first");
+    s.ok(&["switch", "-c", "b"]);
+    std::fs::remove_file(s.path("gone")).unwrap();
+    s.write("a", "2");
+    s.write("z", "unique content");
+    s.commit("second");
+    s.ok(&["switch", "main"]);
+    let chunk = antara_core::object::Kind::Chunk
+        .hash(b"unique content")
+        .to_string();
+    std::fs::remove_file(s.path(&format!(".antara/objects/{}/{}", &chunk[..2], &chunk[2..])))
+        .unwrap();
+    assert!(s.fails(&["switch", "b"]).contains("missing"));
+    assert_eq!(s.read("a"), b"1");
+    assert!(s.ok(&["status"]).contains("On main\nNothing to commit"));
+}
+
+#[test]
+fn a_bad_ignore_file_can_be_undone() {
+    let s = Sandbox::new();
+    s.write(".antaraignore", "*.tmp\n");
+    s.write(".git", "gitdir: elsewhere");
+    s.commit("first");
+    assert!(
+        !s.ok(&["show"]).contains(".git"),
+        "Git's own data is never tracked"
+    );
+    s.write(".antaraignore", "[z-a]\n");
+    assert!(s.fails(&["status"]).contains(".antaraignore"));
+    s.ok(&["log"]);
+    s.ok(&["restore", ".antaraignore"]);
+    s.ok(&["status"]);
+}
+
+#[test]
+fn tracked_files_in_an_ignored_directory_stay_tracked() {
+    let s = Sandbox::new();
+    s.write(".antaraignore", "out/\n");
+    s.write("out/f", "1");
+    s.write("out/g", "1");
+    s.ok(&["add", "--force", "out/f"]);
+    s.commit("first");
+    s.write("out/f", "2");
+    s.ok(&["add", "out"]);
+    let status = s.ok(&["status"]);
+    assert!(
+        status.contains("M out/f") && !status.contains("out/g"),
+        "{status}"
+    );
+}
+
+#[test]
+fn fsck_reports_every_problem_and_skips_stray_files() {
+    let s = Sandbox::new();
+    s.write("a", "1");
+    s.commit("first");
+    s.write(".antara/objects/.DS_Store", "finder");
+    s.write(".antara/refs/heads/.DS_Store", "finder");
+    s.ok(&["fsck"]);
+    s.ok(&["branch"]);
+    s.write(".antara/refs/heads/bad", "garbage");
+    s.write(".antara/index", "garbage");
+    let out = s.command(&["fsck"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("branch bad") && text.contains("index"),
+        "{text}"
+    );
+}

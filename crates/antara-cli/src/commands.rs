@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
@@ -192,11 +192,10 @@ fn log(repo: &Repo, rev: &str, path: Option<&str>, max: usize, out: &mut String)
         if shown == max {
             break;
         }
-        if let Some(path) = path {
-            let inside = |p: &str| path.is_empty() || Path::new(p).starts_with(path);
-            if !repo.commit_changes(&commit)?.iter().any(|(p, _)| inside(p)) {
-                continue;
-            }
+        if let Some(path) = path
+            && !repo.commit_touches(&commit, path)?
+        {
+            continue;
         }
         if shown > 0 {
             out.push('\n');

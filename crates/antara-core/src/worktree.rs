@@ -2,6 +2,7 @@
 
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
@@ -11,7 +12,8 @@ use crate::{Error, REPO_DIR, Result, fsutil};
 /// Files that CAD and EDA tools write beside a design but that are not part
 /// of it. `.antaraignore` can re-include any of them with `!pattern`.
 const DEFAULT_IGNORES: &[&str] = &[
-    ".git/",
+    // A directory, or a file in Git worktrees and submodules.
+    ".git",
     ".DS_Store",
     // KiCad: backups, caches, lock files, local history and autosaves.
     "*-backups/",
@@ -29,29 +31,44 @@ const IGNORE_FILE: &str = ".antaraignore";
 pub(crate) struct Worktree {
     root: PathBuf,
     tmp: PathBuf,
-    ignore: Gitignore,
+    ignore: OnceLock<Gitignore>,
+}
+
+/// Content that is on disk but not yet at its path; see [`Worktree::prepare`].
+pub(crate) struct Prepared {
+    path: String,
+    temp: PathBuf,
 }
 
 impl Worktree {
-    pub fn open(root: &Path) -> Result<Worktree> {
-        let mut builder = GitignoreBuilder::new(root);
+    pub fn open(root: &Path) -> Worktree {
+        let tmp = root.join(REPO_DIR).join("tmp");
+        Worktree {
+            root: root.to_path_buf(),
+            tmp,
+            ignore: OnceLock::new(),
+        }
+    }
+
+    /// The ignore rules. They load on first use, so a mistake in the user's
+    /// file only stops the commands that need them.
+    fn ignore(&self) -> Result<&Gitignore> {
+        if let Some(ignore) = self.ignore.get() {
+            return Ok(ignore);
+        }
+        let mut builder = GitignoreBuilder::new(&self.root);
         let bad = |e: ignore::Error| Error::Invalid(format!("{IGNORE_FILE}: {e}"));
         for pattern in DEFAULT_IGNORES {
             builder.add_line(None, pattern).map_err(bad)?;
         }
-        let file = root.join(IGNORE_FILE);
+        let file = self.root.join(IGNORE_FILE);
         if file.is_file()
             && let Some(e) = builder.add(&file)
         {
             return Err(bad(e));
         }
         let ignore = builder.build().map_err(bad)?;
-        let tmp = root.join(REPO_DIR).join("tmp");
-        Ok(Worktree {
-            root: root.to_path_buf(),
-            tmp,
-            ignore,
-        })
+        Ok(self.ignore.get_or_init(|| ignore))
     }
 
     fn full(&self, path: &str) -> PathBuf {
@@ -59,13 +76,15 @@ impl Worktree {
     }
 
     /// Whether the path or a directory above it matches an ignore pattern.
-    pub fn is_ignored(&self, path: &str) -> bool {
-        let is_dir = self
-            .metadata(path)
-            .is_ok_and(|m| m.is_some_and(|m| m.is_dir()));
-        self.ignore
+    pub fn is_ignored(&self, path: &str) -> Result<bool> {
+        self.ignored(path, self.metadata(path)?.is_some_and(|m| m.is_dir()))
+    }
+
+    fn ignored(&self, path: &str, is_dir: bool) -> Result<bool> {
+        Ok(self
+            .ignore()?
             .matched_path_or_any_parents(path, is_dir)
-            .is_ignore()
+            .is_ignore())
     }
 
     /// Metadata of a path, or `None` if it does not exist. A path that leads
@@ -109,11 +128,11 @@ impl Worktree {
     }
 
     /// Files at `path` or below it that are not ignored, in no fixed order.
-    /// `path` itself is reported even if it is ignored.
-    pub fn scan(&self, path: &str, out: &mut Vec<String>) -> Result<()> {
+    /// With `all`, ignored files are included.
+    pub fn scan(&self, path: &str, all: bool, out: &mut Vec<String>) -> Result<()> {
         match self.metadata(path)? {
             None => Ok(()),
-            Some(m) if m.is_dir() => self.scan_dir(path, out),
+            Some(m) if m.is_dir() => self.scan_dir(path, all, out),
             Some(m) if m.is_file() || m.is_symlink() => {
                 out.push(path.to_owned());
                 Ok(())
@@ -122,7 +141,7 @@ impl Worktree {
         }
     }
 
-    fn scan_dir(&self, dir: &str, out: &mut Vec<String>) -> Result<()> {
+    fn scan_dir(&self, dir: &str, all: bool, out: &mut Vec<String>) -> Result<()> {
         let full = self.full(dir);
         for entry in fs::read_dir(&full).map_err(Error::io(&full))? {
             let entry = entry.map_err(Error::io(&full))?;
@@ -135,7 +154,7 @@ impl Worktree {
                 format!("{dir}/{lossy}")
             };
             if lossy.eq_ignore_ascii_case(REPO_DIR)
-                || self.ignore.matched(&path, kind.is_dir()).is_ignore()
+                || (!all && self.ignored(&path, kind.is_dir())?)
                 || !(kind.is_dir() || kind.is_file() || kind.is_symlink())
             {
                 continue;
@@ -148,7 +167,7 @@ impl Worktree {
             if !kind.is_dir() {
                 out.push(path);
             } else if !entry.path().join(REPO_DIR).is_dir() {
-                self.scan_dir(&path, out)?;
+                self.scan_dir(&path, all, out)?;
             }
         }
         Ok(())
@@ -173,45 +192,33 @@ impl Worktree {
         Ok(false)
     }
 
-    /// Creates or replaces a file. The caller has checked that nothing
-    /// valuable is in the way.
-    pub fn write(&self, path: &str, mode: Mode, content: &[u8]) -> Result<()> {
-        let full = self.full(path);
+    /// Writes a file's content beside the working copy. Nothing visible
+    /// changes until [`Worktree::place`].
+    pub fn prepare(&self, path: &str, mode: Mode, content: &[u8]) -> Result<Prepared> {
+        let (temp, mut file) = fsutil::temp_file(&self.tmp)?;
+        let done = match mode {
+            Mode::Symlink => fs::remove_file(&temp).and_then(|()| make_link(content, &temp)),
+            _ => std::io::Write::write_all(&mut file, content)
+                .and_then(|()| set_executable(&file, mode == Mode::Executable)),
+        };
+        done.map_err(Error::io(self.full(path)))?;
+        Ok(Prepared {
+            path: path.to_owned(),
+            temp,
+        })
+    }
+
+    /// Moves prepared content to its path. The caller has checked that
+    /// nothing valuable is in the way.
+    pub fn place(&self, prepared: &Prepared) -> Result<()> {
+        let full = self.full(&prepared.path);
         if full.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             remove_empty_dirs(&full)?;
         }
         if let Some(dir) = full.parent() {
             fs::create_dir_all(dir).map_err(Error::io(dir))?;
         }
-        if mode == Mode::Symlink {
-            return self.write_link(&full, content);
-        }
-        let (temp, mut file) = fsutil::temp_file(&self.tmp)?;
-        let done = std::io::Write::write_all(&mut file, content)
-            .and_then(|()| set_executable(&file, mode == Mode::Executable))
-            .and_then(|()| fs::rename(&temp, &full));
-        if done.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        done.map_err(Error::io(&full))
-    }
-
-    #[cfg(unix)]
-    fn write_link(&self, full: &Path, target: &[u8]) -> Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        let (temp, _) = fsutil::temp_file(&self.tmp)?;
-        fs::remove_file(&temp)
-            .and_then(|()| std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), &temp))
-            .and_then(|()| fs::rename(&temp, full))
-            .map_err(Error::io(full))
-    }
-
-    #[cfg(not(unix))]
-    fn write_link(&self, full: &Path, _: &[u8]) -> Result<()> {
-        Err(Error::Invalid(format!(
-            "{}: links need a Unix system",
-            full.display()
-        )))
+        fs::rename(&prepared.temp, &full).map_err(Error::io(&full))
     }
 
     /// Deletes a file and the directories this leaves empty.
@@ -228,6 +235,17 @@ impl Worktree {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn make_link(target: &[u8], at: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), at)
+}
+
+#[cfg(not(unix))]
+fn make_link(_: &[u8], _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("links need a Unix system"))
 }
 
 fn remove_empty_dirs(dir: &Path) -> Result<()> {

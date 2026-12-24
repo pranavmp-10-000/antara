@@ -216,15 +216,15 @@ fn log_show_and_revisions() {
     assert!(s.fails(&["log"]).contains("no commits yet"));
     for n in 1..=3 {
         s.write(&format!("f{n}"), "x");
-        s.commit(&format!("commit {n}"));
+        s.commit(&format!("change {n}"));
     }
     let log = s.ok(&["log"]);
-    let order: Vec<_> = ["commit 3", "commit 2", "commit 1"]
+    let order: Vec<_> = ["change 3", "change 2", "change 1"]
         .map(|m| log.find(m))
         .into();
     assert!(order.is_sorted() && order[0].is_some(), "{log}");
     let only = s.ok(&["log", "f2"]);
-    assert!(only.contains("commit 2") && !only.contains("commit 1"));
+    assert!(only.contains("change 2") && !only.contains("change 1"));
     assert!(s.ok(&["show", "HEAD~1"]).ends_with("A f2\n"));
     let hash = log.split_whitespace().nth(1).unwrap();
     assert_eq!(s.ok(&["show", &hash[..8]]), s.ok(&["show"]));

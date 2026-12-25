@@ -6,6 +6,9 @@ updates:
     commit-message: { prefix: chore, include: scope }
     groups:
       cargo: { patterns: ["*"] }
+    ignore:
+      # Its output is part of the stored format; see crates/antara-core/src/archive.rs.
+      - dependency-name: zlib-rs
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }

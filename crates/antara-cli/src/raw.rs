@@ -77,22 +77,23 @@ fn binary(old: &[u8], new: &[u8], change: Change) -> String {
         Change::Modified => {}
     }
     let had: BTreeSet<Hash> = pieces(old).into_keys().collect();
-    let kept: usize = pieces(new)
+    let stored = pieces(new);
+    let kept: usize = stored
         .iter()
         .filter(|(h, _)| had.contains(h))
         .map(|(_, n)| n)
         .sum();
     let (from, to) = (size(old.len() as u64), size(new.len() as u64));
-    let share = 100 * kept / new.len().max(1);
+    // Not of the file: the members of an archive count unpacked.
+    let share = 100 * kept / stored.values().sum::<usize>().max(1);
     format!("binary, {from} to {to}, {share}% of the new content unchanged")
 }
 
 /// Bytes covered by each distinct chunk of a file.
 fn pieces(content: &[u8]) -> BTreeMap<Hash, usize> {
     let mut out = BTreeMap::new();
-    for piece in antara_core::store::chunks(content) {
-        *out.entry(antara_core::store::content_hash(piece))
-            .or_default() += piece.len();
+    for (hash, len) in antara_core::store::chunks(content) {
+        *out.entry(hash).or_default() += len;
     }
     out
 }

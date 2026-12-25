@@ -5,10 +5,11 @@
 //!
 //! | Object | Keys |
 //! | --- | --- |
-//! | Blob | 0 version, 1 size, 2 BLAKE3 of the whole content, 3 chunk hashes, concatenated |
+//! | Blob | 0 version, 1 size, 2 BLAKE3 of the whole content, 3 chunk hashes, concatenated, 4 parts of an archive |
 //! | Tree | 0 version, 1 entries `[name, mode, hash]` in byte order of the name |
 //! | Commit | 0 version, 1 tree, 2 parents, 3 author, 4 time (Unix seconds), 5 message |
 
+use crate::archive::Part;
 use crate::cbor::{Map, Value};
 use crate::{Error, Hash, REPO_DIR, Result};
 
@@ -61,8 +62,14 @@ pub struct Blob {
     pub size: u64,
     /// Plain BLAKE3 of the content; it does not depend on the chunking.
     pub content: Hash,
-    /// Chunks in file order.
+    /// Chunks in file order. For an archive: first those of its members, then
+    /// those of what is between them.
     pub chunks: Vec<Hash>,
+    /// How to put an archive together from the content of the chunks. Empty
+    /// for files that are stored as they are.
+    ///
+    /// Stored as one array, three numbers for each part.
+    pub parts: Vec<Part>,
     /// Fields written by a newer version.
     pub extra: Map,
 }
@@ -167,8 +174,17 @@ impl Blob {
     pub fn encode(&self) -> Vec<u8> {
         let chunks = self.chunks.iter().flat_map(|h| h.0).collect();
         let size = Value::Int(self.size as i64);
+        let mut extra = self.extra.clone();
+        if !self.parts.is_empty() {
+            let numbers = self
+                .parts
+                .iter()
+                .flat_map(|p| [p.before, p.size, p.encoding]);
+            let numbers = numbers.map(|n| Value::Int(n as i64)).collect();
+            extra.insert(4, Value::Array(numbers));
+        }
         encode(
-            &self.extra,
+            &extra,
             vec![size, self.content.into(), Value::Bytes(chunks)],
         )
     }
@@ -183,13 +199,37 @@ impl Blob {
             return Err(f.bad("chunk list"));
         }
         let chunks = raw.as_chunks().0.iter().copied().map(Hash).collect();
+        let parts = if f.0.contains_key(&4) {
+            f.get(4, parts)?
+        } else {
+            vec![]
+        };
         Ok(Blob {
             size,
             content,
             chunks,
+            parts,
             extra: f.0,
         })
     }
+}
+
+/// Reads the parts of an archive; there is at least one.
+fn parts(value: &Value) -> Option<Vec<Part>> {
+    let numbers: Vec<u64> = value
+        .as_array()?
+        .iter()
+        .map(Value::as_u64)
+        .collect::<Option<_>>()?;
+    let (parts, []) = numbers.as_chunks() else {
+        return None;
+    };
+    let part = |[before, size, encoding]: &[u64; 3]| Part {
+        before: *before,
+        size: *size,
+        encoding: *encoding,
+    };
+    (!parts.is_empty()).then(|| parts.iter().map(part).collect())
 }
 
 impl Tree {
@@ -289,6 +329,7 @@ mod tests {
             size: 5,
             content,
             chunks: vec![Kind::Chunk.hash(b"hello")],
+            parts: vec![],
             extra: Map::new(),
         }
     }

@@ -14,15 +14,17 @@
 //! | 5 | like 0, where `gc` found no form that is smaller |
 //! | 6 | a slice of a group, only in packs |
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::archive::{Part, Split};
 use crate::gc::Recent;
 use crate::object::{Blob, Commit, Kind, Tree};
 use crate::pack::{MAX_PACK, Pack, PackWriter, Stored};
-use crate::{Error, Hash, Result, chunk, delta, fsutil};
+use crate::{Error, Hash, Result, archive, chunk, delta, fsutil};
 
 const HEADER: usize = 10;
 pub(crate) const RAW: u8 = 0;
@@ -449,10 +451,12 @@ impl Store {
         for chunk in &blob.chunks {
             out.extend_from_slice(&self.get(Kind::Chunk, chunk)?);
         }
+        let bad = || Error::Corrupt(format!("blob {hash}: chunks do not match the file"));
+        if !blob.parts.is_empty() {
+            out = archive::join(&blob.parts, &out, blob.size).ok_or_else(bad)?;
+        }
         if out.len() as u64 != blob.size || content_hash(&out) != blob.content {
-            return Err(Error::Corrupt(format!(
-                "blob {hash}: chunks do not match the file"
-            )));
+            return Err(bad());
         }
         Ok(out)
     }
@@ -567,11 +571,26 @@ impl Batch<'_> {
 
     /// Adds a file's content and returns its blob.
     pub fn put_file(&mut self, content: &[u8]) -> Result<Hash> {
+        self.put_layout(content, &Layout::of(content))
+    }
+
+    /// Like [`Batch::put_file`], but keeps the blob of a version in `known` if
+    /// that has the same content. Older versions of Antara stored archives
+    /// whole; taking them apart now would look like a change.
+    pub(crate) fn put_file_like(&mut self, content: &[u8], known: &[Hash]) -> Result<Hash> {
+        let layout = Layout::of(content);
+        let whole = Layout::whole(content);
+        // Compares addresses, so that this also restores a blob that is lost.
+        let was_whole = !layout.parts.is_empty() && known.contains(&whole.hash(content));
+        self.put_layout(content, if was_whole { &whole } else { &layout })
+    }
+
+    fn put_layout(&mut self, content: &[u8], layout: &Layout) -> Result<Hash> {
         let mut chunks = Vec::new();
-        for piece in chunk::split(content) {
+        for piece in layout.chunks() {
             chunks.push(self.put(Kind::Chunk, piece)?);
         }
-        self.put(Kind::Blob, &blob(content, chunks).encode())
+        self.put(Kind::Blob, &layout.blob(content, chunks).encode())
     }
 
     /// Makes every object of the batch visible and durable.
@@ -636,32 +655,127 @@ pub fn content_hash(content: &[u8]) -> Hash {
     Hash(*blake3::hash(content).as_bytes())
 }
 
-/// The blob that `content` is stored as.
-pub(crate) fn describe(content: &[u8]) -> Blob {
-    blob(
-        content,
-        chunk::split(content)
-            .map(|piece| Kind::Chunk.hash(piece))
-            .collect(),
-    )
+/// How the content of a file is stored.
+struct Layout<'a> {
+    /// How to put an archive together; empty for other files.
+    parts: Vec<Part>,
+    /// What is cut into chunks, each piece on its own.
+    pieces: Vec<Cow<'a, [u8]>>,
 }
 
-fn blob(content: &[u8], chunks: Vec<Hash>) -> Blob {
-    let size = content.len() as u64;
-    Blob {
-        size,
-        content: content_hash(content),
-        chunks,
-        extra: Default::default(),
+impl<'a> Layout<'a> {
+    fn whole(content: &'a [u8]) -> Layout<'a> {
+        Layout {
+            parts: vec![],
+            pieces: vec![Cow::Borrowed(content)],
+        }
     }
+
+    fn of(content: &'a [u8]) -> Layout<'a> {
+        match archive::split(content) {
+            Some(Split { parts, pieces }) => Layout { parts, pieces },
+            None => Layout::whole(content),
+        }
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        self.pieces.iter().flat_map(|piece| chunk::split(piece))
+    }
+
+    fn blob(&self, content: &[u8], chunks: Vec<Hash>) -> Blob {
+        Blob {
+            size: content.len() as u64,
+            content: content_hash(content),
+            chunks,
+            parts: self.parts.clone(),
+            extra: Default::default(),
+        }
+    }
+
+    fn describe(&self, content: &[u8]) -> Blob {
+        self.blob(
+            content,
+            self.chunks().map(|c| Kind::Chunk.hash(c)).collect(),
+        )
+    }
+
+    fn hash(&self, content: &[u8]) -> Hash {
+        Kind::Blob.hash(&self.describe(content).encode())
+    }
+}
+
+/// The blob that `content` is stored as.
+#[cfg(test)]
+pub(crate) fn describe(content: &[u8]) -> Blob {
+    Layout::of(content).describe(content)
 }
 
 /// Address `content` would have as a blob, without storing it.
 pub fn hash_file(content: &[u8]) -> Hash {
-    Kind::Blob.hash(&describe(content).encode())
+    Layout::of(content).hash(content)
 }
 
-/// The pieces that `content` is stored as, in order.
-pub fn chunks(content: &[u8]) -> impl Iterator<Item = &[u8]> {
-    chunk::split(content)
+/// Address and length of each chunk that `content` is stored as.
+pub fn chunks(content: &[u8]) -> Vec<(Hash, usize)> {
+    let layout = Layout::of(content);
+    let chunks = layout.chunks().map(|c| (Kind::Chunk.hash(c), c.len()));
+    chunks.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::tests::design;
+    use crate::{IndexEntry, Repo, object::Mode};
+
+    /// Archives that an older Antara stored whole must not look changed.
+    #[test]
+    fn an_archive_that_was_stored_whole_keeps_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        Repo::init(dir.path()).unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let content = design(1);
+        std::fs::write(dir.path().join("a.sc"), &content).unwrap();
+        repo.add(&["a.sc".into()], false).unwrap();
+        let new = repo.index().unwrap().entries["a.sc"].hash;
+
+        let mut batch = repo.store.batch();
+        let old = batch
+            .put_layout(&content, &Layout::whole(&content))
+            .unwrap();
+        batch.finish().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(repo.store.read_file(&old).unwrap(), content);
+        let mut index = repo.index().unwrap();
+        let (mode, hash) = (Mode::File, old);
+        index.insert("a.sc", IndexEntry { mode, hash });
+        let path = dir.path().join(".antara/index");
+        index.save(&dir.path().join(".antara/tmp"), &path).unwrap();
+        repo.commit("a", 1, "old").unwrap();
+
+        // Saved again with the same bytes, then edited and put back.
+        std::fs::write(dir.path().join("a.sc"), &content).unwrap();
+        let clean = |repo: &Repo| {
+            let status = repo.status().unwrap();
+            status.staged.is_empty() && status.unstaged.is_empty()
+        };
+        assert!(clean(&repo));
+        repo.add(&["a.sc".into()], false).unwrap();
+        assert!(clean(&repo));
+        std::fs::write(dir.path().join("a.sc"), design(2)).unwrap();
+        repo.add(&["a.sc".into()], false).unwrap();
+        assert!(!clean(&repo));
+        std::fs::write(dir.path().join("a.sc"), &content).unwrap();
+        repo.add(&["a.sc".into()], false).unwrap();
+        assert!(clean(&repo));
+
+        // Adding it again also restores it.
+        std::fs::remove_file(repo.store.path(&old)).ok();
+        std::fs::remove_dir_all(dir.path().join(".antara/packs")).unwrap();
+        std::fs::create_dir(dir.path().join(".antara/packs")).unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        assert!(!repo.store.has(&old));
+        repo.add(&["a.sc".into()], false).unwrap();
+        assert_eq!(repo.store.read_file(&old).unwrap(), content);
+    }
 }

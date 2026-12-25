@@ -1,0 +1,135 @@
+//! `diff --geometry`: what `solidcraft-cli` measures on both versions.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
+
+use antara_core::change::{Class, Field, Kind, Record};
+use antara_core::driver::{Driver, Source};
+use antara_core::repo::{Change, Snapshot, changes};
+use antara_core::{Error, REPO_DIR, Repo, Result, is_under};
+use antara_solidcraft::SolidCraft;
+use antara_solidcraft::geometry::{Report, compare};
+
+/// Field that says that the geometry is the same.
+pub const SAME: &str = "same geometry";
+
+fn cli() -> OsString {
+    std::env::var_os("ANTARA_SOLIDCRAFT_CLI").unwrap_or_else(|| "solidcraft-cli".into())
+}
+
+fn run(args: &[&std::ffi::OsStr]) -> Result<std::process::Output> {
+    let program = cli();
+    Command::new(&program).args(args).output().map_err(|e| {
+        let program = program.to_string_lossy();
+        Error::NotFound(format!(
+            "cannot run {program}: {e}\n--geometry needs SolidCraft; if solidcraft-cli is not on \
+             PATH, set ANTARA_SOLIDCRAFT_CLI to it"
+        ))
+    })
+}
+
+/// Evaluates one version of a design. The inner error says why this design
+/// cannot be compared.
+fn evaluate(
+    source: &Source,
+    path: &str,
+    cache: &str,
+    work: &Path,
+) -> Result<std::result::Result<Report, String>> {
+    if let Some(report) = source.cached(cache, path).and_then(|b| Report::read(&b)) {
+        return Ok(Ok(report));
+    }
+    let content = source.read(path)?.unwrap_or_default();
+    let extension = path.rsplit('.').next().unwrap_or("sc");
+    let file = work.join(format!("design.{extension}"));
+    std::fs::write(&file, content).map_err(Error::io(&file))?;
+    // Features that fail are part of the result.
+    let out = run(&["eval".as_ref(), file.as_ref(), "--allow-errors".as_ref()])?;
+    let report = Report::read(&out.stdout).filter(|_| out.status.success());
+    if report.is_some() {
+        source.cache(cache, path, &out.stdout);
+    }
+    Ok(report.ok_or_else(|| {
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.lines().find(|l| !l.trim().is_empty());
+        said.unwrap_or("solidcraft-cli could not measure every body")
+            .to_owned()
+    }))
+}
+
+/// Compares the geometry of every design that is in both snapshots and
+/// changed.
+pub fn records(
+    repo: &Repo,
+    old: &Snapshot,
+    new: &Snapshot,
+    files: &[String],
+) -> Result<Vec<Record>> {
+    let designs: Vec<String> = changes(&old.files, &new.files)
+        .into_iter()
+        .filter(|(path, change)| *change == Change::Modified && SolidCraft.handles(path))
+        .map(|(path, _)| path)
+        .filter(|path| files.is_empty() || files.iter().any(|f| is_under(path, f)))
+        .collect();
+    if designs.is_empty() {
+        return Ok(vec![]);
+    }
+    // Another version may measure something else.
+    let version = run(&["--version".as_ref()])?.stdout;
+    let version = String::from_utf8_lossy(&version);
+    let plain = |c: char| {
+        if c.is_ascii_alphanumeric() || c == '.' {
+            c
+        } else {
+            '-'
+        }
+    };
+    let cache = format!(
+        "geometry-{}",
+        version.trim().chars().map(plain).collect::<String>()
+    );
+    let work = repo
+        .root()
+        .join(REPO_DIR)
+        .join(format!("geometry-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(Error::io(&work))?;
+    let result = compare_all(repo, old, new, &designs, &cache, &work);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn compare_all(
+    repo: &Repo,
+    old: &Snapshot,
+    new: &Snapshot,
+    designs: &[String],
+    cache: &str,
+    work: &Path,
+) -> Result<Vec<Record>> {
+    let mut out = Vec::new();
+    for path in designs {
+        let old = evaluate(&Source::new(repo, old), path, cache, work)?;
+        let new = evaluate(&Source::new(repo, new), path, cache, work)?;
+        let file = |class| Record::new(Kind::Derived, class, path, "file", "file", path);
+        match (old, new) {
+            (Ok(old), Ok(new)) => {
+                let found = compare(path, &old, &new);
+                if found.is_empty() {
+                    out.push(file(Class::Metadata).with(SAME, None, None));
+                }
+                out.extend(found);
+            }
+            (a, b) => {
+                let why = [a.err(), b.err()]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap_or_default();
+                let why = Field::Text(format!("geometry: {why}"));
+                out.push(file(Class::Functional).with("not compared", None, Some(why)));
+            }
+        }
+    }
+    Ok(out)
+}

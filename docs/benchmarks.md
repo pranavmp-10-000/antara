@@ -36,6 +36,37 @@ cargo build --release
 scripts/benchmark.sh <git-repo> [<directory-in-repo>]
 ```
 
+## SolidCraft archives
+
+A `.sc` file is a ZIP archive. Antara stores its members unpacked if it can pack them again to the same bytes. Measured on 2026-12-25 on the 649 archives in the [SolidCraft repository](https://github.com/tangency-labs/solidcraft), saved by many versions from 0.45 to 0.71:
+
+| | Archives |
+| --- | --- |
+| All members can be unpacked | 644 (99.2%) |
+| At least one member has to stay packed | 5 (0.8%) |
+| Come back byte-exact | 649 |
+
+Stored together, they take 25.7 MB, against 37.7 MB as whole archives. The encoder gave the same bytes on x86-64 with and without SIMD, ARM64 and big-endian PowerPC (the last three emulated).
+
+Store size in MB after packing, for designs that were edited and saved with `solidcraft-cli` 0.72.0 (made for this test, not real projects):
+
+| Design | Saves | All files | Antara | Antara, whole archives | Git + LFS | Git |
+| --- | --- | --- | --- | --- | --- | --- |
+| Raspberry Pi case, parameters | 13 | 2.5 | **0.6** | 1.4 | 2.5 | 1.5 |
+| Wheel with 31 spokes, radii | 11 | 8.3 | **2.9** | 6.6 | 7.7 | 6.6 |
+| Plate with an imported STEP file | 7 | 13.2 | **3.8** | 6.3 | 13.2 | 9.3 |
+
+**What it costs.** Committing takes longer, 1.3 to 2.0 s for the whole history instead of 0.4 to 1.0 s, because each member is packed again to check it. And most of what is stored is not the design: without the evaluated bodies and pictures that SolidCraft saves in each file, the three stores would take 0.015, 0.008 and 0.22 MB. Antara cannot leave them out, because a file must come back exactly.
+
+**Saving without an edit.** SolidCraft 0.72.0 opened and saved each design in its repository, twice:
+
+| | Designs | Reported as a design change |
+| --- | --- | --- |
+| Saved again by the same version | 674 | 0 |
+| First save, mostly from older versions | 676 | 35 |
+
+In the second row, 15 designs link to another file by a relative path, which changed because the copy was in another directory. In the others, SolidCraft rewrote a value when it upgraded the file, such as the direction of a fillet from `auto` to `swept`.
+
 ## Diffing boards
 
 `antara diff` after moving one footprint and one track, on the largest boards of the KiCad 10 demos. *First* parses both versions; *again* uses the parsed forms that the first run kept.

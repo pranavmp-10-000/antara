@@ -393,14 +393,14 @@ fn commit_refuses_files_with_missing_chunks() {
 #[test]
 fn the_first_change_upgrades_an_old_repository() {
     let s = Sandbox::new();
-    for old in ["1", "2"] {
+    for old in ["1", "2", "3"] {
         s.write(".antara/format", old);
         s.ok(&["status"]);
         s.write("a", old);
         s.commit("next");
-        assert_eq!(s.read(".antara/format"), b"3");
+        assert_eq!(s.read(".antara/format"), b"4");
     }
-    s.write(".antara/format", "4");
+    s.write(".antara/format", "5");
     assert!(s.fails(&["status"]).contains("update Antara"));
 }
 

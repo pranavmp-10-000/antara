@@ -2,7 +2,7 @@
 
 Version control for hardware design files: KiCad, SolidCraft and STEP. Antara keeps Git's model (commits, branches, merges, remotes) and adds storage built for large binaries, plus diffs and merges that work on parts, nets and features instead of lines.
 
-**Status: early development.** Local history works for any file, and Antara explains changes to KiCad schematics and boards. SolidCraft comes next; the [roadmap](docs/ROADMAP.md) lists each phase and how to try it. The storage format may still change.
+**Status: early development.** Local history works for any file, and Antara explains changes to KiCad schematics and boards and to SolidCraft designs. STEP comes next; the [roadmap](docs/ROADMAP.md) lists each phase and how to try it. The storage format may still change.
 
 The name is the Kannada word ಅಂತರ (*antara*), meaning difference.
 
@@ -41,6 +41,8 @@ antara blame main.kicad_pcb --item J1   # who last changed each field
 If `kicad-cli` is not on `PATH`, set `ANTARA_KICAD_CLI` to it. Moved symbols and redrawn wires are only counted; `--all` lists them. `--json` gives every record to programs, and `--agent` one short line per change to AI agents.
 
 Large files are split into chunks, so a small edit to a big STEP file costs kilobytes. `antara gc` packs the store and keeps old versions as differences ([benchmarks](docs/benchmarks.md)); `antara diff --raw` compares lines and bytes.
+
+SolidCraft designs work the same way: `antara diff` lists parameters with what follows from them, features, sketches, components and joints. `antara diff --geometry` also measures the bodies of both versions with `solidcraft-cli`; set `ANTARA_SOLIDCRAFT_CLI` if it is not on `PATH`.
 
 KiCad backups, caches and lock files are ignored by default. Add your own patterns to `.antaraignore`, in `.gitignore` syntax.
 

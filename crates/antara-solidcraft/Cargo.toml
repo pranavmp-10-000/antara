@@ -1,0 +1,16 @@
+[package]
+name = "antara-solidcraft"
+description = "SolidCraft driver for Antara"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+antara-core.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

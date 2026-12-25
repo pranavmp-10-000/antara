@@ -16,7 +16,7 @@ dir="${2:-.}"
 revisions="${REVISIONS:-20}"
 antara="${ANTARA:-$root/target/release/antara}"
 # CAD and binary files go to LFS. KiCad's text files stay in Git, as is usual.
-lfs="${LFS_TRACK:-*.step *.stp *.stl *.3mf *.f3d *.f3z *.wrl *.sldprt *.sldasm *.pdf *.png *.jpg *.jpeg *.gif *.zip *.rar *.7z *.xls *.xlsx *.bin}"
+lfs="${LFS_TRACK:-*.step *.stp *.stl *.3mf *.f3d *.f3z *.sc *.solidcraft *.wrl *.sldprt *.sldasm *.pdf *.png *.jpg *.jpeg *.gif *.zip *.rar *.7z *.xls *.xlsx *.bin}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

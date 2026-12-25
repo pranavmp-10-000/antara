@@ -9,8 +9,8 @@ Antara is built in ten phases after the skeleton. Each one ends with something y
 | 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | Built |
 | 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | Built |
 | 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | Built |
-| 5. SolidCraft diff | Parameter and feature diff | SolidCraft | Next |
-| 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | |
+| 5. SolidCraft diff | Parameter and feature diff | SolidCraft | Built |
+| 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | Next |
 | 7. KiCad merge | Object-level merge and `resolve` | KiCad 8+ | |
 | 8. SolidCraft merge | Linked conflicts across parts and files | SolidCraft | |
 | 9. Remotes | `serve`, `clone`, `push`, `pull`, shared locks | Rust | |
@@ -79,7 +79,7 @@ antara fsck
 
 **Try it:** change one parameter, reorder two features, save, and run `antara diff`. Then save again without editing: the diff should be empty.
 
-**Gate:** every `.sc` fixture is restored byte-exact, and saving without an edit reports no design change. The share of archives that needed the fallback is measured and published.
+**Gate:** every `.sc` fixture is restored byte-exact, and saving without an edit reports no design change. The share of archives that needed the fallback is measured and published. Results are in [benchmarks.md](benchmarks.md#solidcraft-archives).
 
 ## Phase 6: STEP diff and locks
 
@@ -131,7 +131,10 @@ Checks made on 2026-12-25 changed some details of the [design](design.md):
 - **Benchmark against plain Git too.** The design says Git stores every version whole. That is true of loose objects and LFS, but packed Git stores deltas and may do well on KiCad text. The benchmark therefore reports both, even if Git wins.
 - **STEP without OpenCascade, if possible.** `solidcraft-cli eval` accepts STEP files, so phase 6 starts by testing whether its measurements are enough for fingerprints. OpenCascade adds a C++ build and an LGPL dependency, so it is the fallback.
 - **KiCad 8 or newer.** ERC and DRC from the command line need it. Ubuntu 24.04 packages version 7, so use the KiCad PPA.
-- **Exact `.sc` rebuild is uncertain.** It depends on reproducing the compression SolidCraft used, which can change between its releases. Saved caches inside the archive also have to be stored, because checkout must be byte-exact. Phase 5 measures both costs.
+- **Exact `.sc` rebuild works, member by member.** Antara unpacks a member only if packing it again with one fixed encoder gives the same bytes, and stores it as it is otherwise, so there is no all-or-nothing fallback. The encoder (zlib-rs 0.6.8) is part of the stored format: its version is pinned, and a golden test guards its output. Any ZIP archive is stored this way, because the format of a file does not decide how it is stored.
+- **Saved caches cost more than the design.** Checkout must be byte-exact, so the evaluated bodies and the picture that SolidCraft saves in each file are stored too. They are 94% to 99% of the store ([benchmarks](benchmarks.md#solidcraft-archives)).
+- **SolidCraft documents are compared by structure, not by a list of known fields.** The format is at version 101 and gains fields every week. Every key becomes a field of some object, and a test changes each value of a design to check that it shows up. Across versions of the format, a setting that only one side has counts as metadata, as for KiCad.
+- **Expressions are evaluated by Antara,** but only those it is sure about; otherwise only the expression is shown.
 - **Blob records.** A blob stores the BLAKE3 of the whole file beside its chunk list, so that content can be compared even if chunking changes later. It does not store a detected format: the same bytes under two names must be one blob, so the format comes from the path when it is needed.
 - **Differences between objects.** The design stores every chunk on its own. That kept 64 KB for the smallest edit, so `gc` now stores similar objects as differences and groups the rest. Addresses and commits are the same as before; only packs change. The layout version of a repository is now 3, and older ones are upgraded by the next command that writes.
 - **`gc` keeps unreachable objects** unless it is told to `--prune`, because there is no other way back to a deleted branch yet.

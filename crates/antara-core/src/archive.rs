@@ -1,0 +1,528 @@
+//! Takes ZIP archives apart, so that each member is stored on its own.
+//!
+//! An edit changes a few members of an archive, but the compressed form of a
+//! member changes from the first edited byte to its end. Members are therefore
+//! stored unpacked, and packed again when the file is read. That only works if
+//! the same encoder gives the same bytes, so a member is only unpacked if it
+//! does; the others are stored as they are.
+//!
+//! The result is the content of the members, one after the other, and then
+//! the *frame*: everything between them, such as headers and the directory.
+//! A list of [`Part`]s says how to put the file together again.
+
+use std::borrow::Cow;
+
+use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
+
+/// Members that take less space than this stay in the frame: an object of
+/// their own would cost more than it saves.
+const MIN: usize = 512;
+/// Most bytes that the members of one archive may unpack to. Archives that
+/// would exceed it are stored whole.
+const MAX: usize = 1 << 30;
+/// Deflate cannot pack better than this.
+const MAX_RATIO: usize = 1032;
+
+/// The member is stored as it is in the archive.
+const AS_IS: u64 = 0;
+/// Levels to try, the likeliest first. The first that fits is recorded, so the
+/// order is part of the stored format.
+const LEVELS: [u64; 9] = [6, 1, 9, 2, 3, 4, 5, 7, 8];
+/// The encoder gets its input and gives its output in pieces of these sizes.
+/// Where blocks end can depend on them, so they are part of the format too.
+const INPUT: usize = 1 << 20;
+const OUTPUT: usize = 32 * 1024;
+
+/// How to restore one member and what is before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    /// Bytes of the frame before the member.
+    pub before: u64,
+    /// Length of the stored content of the member.
+    pub size: u64,
+    /// 0 if the member is stored as it is in the archive; 1 to 9 if it has to
+    /// be deflated at this level by zlib-rs 0.6.8. Other encoders, and other
+    /// versions with other output, need numbers of their own.
+    pub encoding: u64,
+}
+
+/// An archive that was taken apart.
+pub(crate) struct Split<'a> {
+    pub parts: Vec<Part>,
+    /// The members, then the frame.
+    pub pieces: Vec<Cow<'a, [u8]>>,
+}
+
+/// Where the data of a member is.
+struct Member {
+    start: usize,
+    end: usize,
+    method: usize,
+    size: usize,
+    crc: usize,
+    name: String,
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let raw = bytes.get(at..)?.first_chunk()?;
+    Some(u16::from_le_bytes(*raw).into())
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let raw = bytes.get(at..)?.first_chunk()?;
+    usize::try_from(u32::from_le_bytes(*raw)).ok()
+}
+
+/// Finds the members through the directory at the end, in the order of their
+/// data. For storage, whatever this gets wrong ends up in the frame, or in a
+/// part that is stored as it is; it cannot change the restored file.
+fn members(content: &[u8]) -> Option<Vec<Member>> {
+    const END: usize = 22;
+    if !content.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let last = content.len().checked_sub(END)?;
+    let end = (last.saturating_sub(0xffff)..=last).rev().find(|at| {
+        content[*at..].starts_with(b"PK\x05\x06")
+            && u16_at(content, at + 20) == Some(content.len() - at - END)
+    })?;
+    let count = u16_at(content, end + 10)?;
+    let mut at = u32_at(content, end + 16)?;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if !content.get(at..)?.starts_with(b"PK\x01\x02") {
+            return None;
+        }
+        let name_end = at + 46 + u16_at(content, at + 28)?;
+        let name = String::from_utf8_lossy(content.get(at + 46..name_end)?).into_owned();
+        let header = u32_at(content, at + 42)?;
+        if !content.get(header..)?.starts_with(b"PK\x03\x04") {
+            return None;
+        }
+        let names = u16_at(content, header + 26)? + u16_at(content, header + 28)?;
+        let start = header + 30 + names;
+        let end = start.checked_add(u32_at(content, at + 20)?)?;
+        if end > content.len() {
+            return None;
+        }
+        out.push(Member {
+            start,
+            end,
+            method: u16_at(content, at + 10)?,
+            size: u32_at(content, at + 24)?,
+            crc: u32_at(content, at + 16)?,
+            name,
+        });
+        at = name_end + u16_at(content, at + 30)? + u16_at(content, at + 32)?;
+    }
+    out.sort_by_key(|m| (m.start, m.end));
+    Some(out)
+}
+
+/// An archive to read members from.
+pub struct Archive<'a> {
+    content: &'a [u8],
+    members: Vec<Member>,
+}
+
+impl<'a> Archive<'a> {
+    /// Opens a ZIP archive; `None` if the content is not one, or a kind that
+    /// design tools do not write, such as ZIP64.
+    pub fn open(content: &'a [u8]) -> Option<Archive<'a>> {
+        let members = members(content)?;
+        Some(Archive { content, members })
+    }
+
+    /// Names of the members, in the order of their data.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.members.iter().map(|m| m.name.as_str())
+    }
+
+    /// Unpacks the only member with this name; `None` if there is not exactly
+    /// one, or if it is damaged or larger than `limit`.
+    pub fn read(&self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        let mut found = self.members.iter().filter(|m| m.name == name);
+        let (Some(member), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        let packed = &self.content[member.start..member.end];
+        let content = match member.method {
+            0 if packed.len() == member.size && member.size <= limit => packed.to_vec(),
+            8 => inflate(packed, member.size, limit)?,
+            _ => return None,
+        };
+        (zlib_rs::crc32::crc32(0, &content) as usize == member.crc).then_some(content)
+    }
+}
+
+/// Takes an archive apart; `None` if there is nothing to gain or the content
+/// is not an archive.
+pub(crate) fn split(content: &[u8]) -> Option<Split<'_>> {
+    let mut parts = Vec::new();
+    let mut pieces = Vec::new();
+    let mut frame = Vec::new();
+    let (mut done, mut total) = (0, 0);
+    for member in members(content)? {
+        if member.start < done || member.end - member.start < MIN {
+            continue;
+        }
+        let packed = &content[member.start..member.end];
+        let unpacked = (member.method == 8).then(|| {
+            let raw = inflate(packed, member.size, MAX.checked_sub(total)?)?;
+            let level = LEVELS.into_iter().find(|l| is_deflated(&raw, *l, packed))?;
+            Some((level, Cow::Owned(raw)))
+        });
+        let (encoding, piece) = unpacked.flatten().unwrap_or((AS_IS, Cow::Borrowed(packed)));
+        total += piece.len();
+        parts.push(Part {
+            before: (member.start - done) as u64,
+            size: piece.len() as u64,
+            encoding,
+        });
+        pieces.push(piece);
+        frame.extend_from_slice(&content[done..member.start]);
+        done = member.end;
+    }
+    if parts.is_empty() || total > MAX.max(content.len()) {
+        return None;
+    }
+    frame.extend_from_slice(&content[done..]);
+    pieces.push(Cow::Owned(frame));
+    Some(Split { parts, pieces })
+}
+
+/// Puts a file together from its parts and the content of all pieces; `None`
+/// if they do not belong together. The caller verifies the result.
+pub(crate) fn join(parts: &[Part], stored: &[u8], size: u64) -> Option<Vec<u8>> {
+    let limit = usize::try_from(size).ok()?;
+    let sum = |n: usize, p: &Part| n.checked_add(usize::try_from(p.size).ok()?);
+    let (mut members, mut frame) = stored.split_at_checked(parts.iter().try_fold(0, sum)?)?;
+    let mut out = Vec::new();
+    for part in parts {
+        let (before, rest) = frame.split_at_checked(usize::try_from(part.before).ok()?)?;
+        let (member, others) = members.split_at_checked(part.size as usize)?;
+        (frame, members) = (rest, others);
+        out.extend_from_slice(before);
+        match part.encoding {
+            AS_IS => out.extend_from_slice(member),
+            level => {
+                let fits = |piece: &[u8]| {
+                    out.extend_from_slice(piece);
+                    out.len() <= limit
+                };
+                deflate(member, level, fits)?.then_some(())?;
+            }
+        }
+        if out.len() > limit {
+            return None;
+        }
+    }
+    out.extend_from_slice(frame);
+    Some(out)
+}
+
+/// Unpacks a member that says it has `size` bytes.
+fn inflate(packed: &[u8], size: usize, limit: usize) -> Option<Vec<u8>> {
+    if size > limit || size / MAX_RATIO > packed.len() {
+        return None;
+    }
+    let mut state = Inflate::new(false, 15);
+    // One more, to see that nothing follows.
+    let mut out = vec![0; size + 1];
+    loop {
+        let (read, written) = (state.total_in() as usize, state.total_out() as usize);
+        let status = state.decompress(
+            packed.get(read..)?,
+            out.get_mut(written..)?,
+            InflateFlush::NoFlush,
+        );
+        match status.ok()? {
+            Status::StreamEnd => break,
+            _ if (state.total_in() as usize, state.total_out() as usize) == (read, written) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    out.truncate(size);
+    (state.total_out() as usize == size).then_some(out)
+}
+
+/// Whether deflating `raw` gives exactly `packed`. Stops at the first
+/// difference.
+fn is_deflated(raw: &[u8], level: u64, packed: &[u8]) -> bool {
+    let mut rest = packed;
+    let same = deflate(raw, level, |piece| match rest.strip_prefix(piece) {
+        Some(tail) => {
+            rest = tail;
+            true
+        }
+        None => false,
+    });
+    same == Some(true) && rest.is_empty()
+}
+
+/// Deflates `raw` and hands the result to `sink` piece by piece. Returns
+/// whether `sink` took them all; `None` if the encoder is unknown or fails.
+fn deflate(raw: &[u8], level: u64, mut sink: impl FnMut(&[u8]) -> bool) -> Option<bool> {
+    let level = i32::try_from(level).ok().filter(|l| (1..=9).contains(l))?;
+    let mut state = Deflate::new(level, false, 15);
+    let mut buffer = vec![0; OUTPUT];
+    let mut step = |state: &mut Deflate, input: &[u8], flush| {
+        let (read, written) = (state.total_in(), state.total_out());
+        let status = state.compress(input, &mut buffer, flush).ok()?;
+        let read = (state.total_in() - read) as usize;
+        let written = (state.total_out() - written) as usize;
+        let taken = sink(&buffer[..written]);
+        Some((read, written, status, taken))
+    };
+    for mut piece in raw.chunks(INPUT) {
+        while !piece.is_empty() {
+            let (read, written, _, taken) = step(&mut state, piece, DeflateFlush::NoFlush)?;
+            if !taken {
+                return Some(false);
+            }
+            if read == 0 && written == 0 {
+                return None;
+            }
+            piece = &piece[read..];
+        }
+    }
+    loop {
+        let (_, written, status, taken) = step(&mut state, &[], DeflateFlush::Finish)?;
+        if !taken {
+            return Some(false);
+        }
+        match status {
+            Status::StreamEnd => return Some(true),
+            _ if written == 0 => return None,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::store::describe;
+
+    /// Text that compresses, with some of it changed by `seed`.
+    fn text(lines: usize, seed: usize) -> Vec<u8> {
+        let line = |n: usize| {
+            format!(
+                "line {n} has {} and {seed}\n",
+                n.wrapping_mul(2_654_435_761)
+            )
+        };
+        (0..lines).map(line).collect::<String>().into_bytes()
+    }
+
+    fn packed(raw: &[u8], level: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let done = deflate(raw, level, |piece| {
+            out.extend_from_slice(piece);
+            true
+        });
+        assert_eq!(done, Some(true));
+        out
+    }
+
+    /// An archive of members with name, content, method and packed bytes.
+    pub(crate) fn zip(members: &[(&str, &[u8], u16, Vec<u8>)]) -> Vec<u8> {
+        let (mut out, mut directory) = (Vec::new(), Vec::new());
+        for (name, raw, method, packed) in members {
+            let at = out.len() as u32;
+            let mut common = vec![20, 0, 0, 0];
+            common.extend(method.to_le_bytes());
+            common.extend([0, 0, 33, 0]);
+            common.extend(zlib_rs::crc32::crc32(0, raw).to_le_bytes());
+            common.extend((packed.len() as u32).to_le_bytes());
+            common.extend((raw.len() as u32).to_le_bytes());
+            common.extend((name.len() as u16).to_le_bytes());
+            common.extend([0, 0]);
+            out.extend(b"PK\x03\x04");
+            out.extend(&common);
+            out.extend(name.as_bytes());
+            out.extend(packed);
+            directory.extend(b"PK\x01\x02\x14\x00");
+            directory.extend(&common);
+            directory.extend([0; 10]);
+            directory.extend(at.to_le_bytes());
+            directory.extend(name.as_bytes());
+        }
+        let (at, count) = (out.len() as u32, members.len() as u16);
+        out.extend(&directory);
+        out.extend(b"PK\x05\x06\0\0\0\0");
+        out.extend([count.to_le_bytes(), count.to_le_bytes()].concat());
+        out.extend((directory.len() as u32).to_le_bytes());
+        out.extend(at.to_le_bytes());
+        out.extend([0, 0]);
+        out
+    }
+
+    /// Like a design: a deflated document, a cache at another level, and a
+    /// picture that is stored.
+    pub(crate) fn design(seed: usize) -> Vec<u8> {
+        design_of(3000, seed)
+    }
+
+    fn design_of(lines: usize, seed: usize) -> Vec<u8> {
+        let (document, cache) = (text(lines, seed), text(3 * lines, 0));
+        let picture: Vec<u8> = blake3::hash(b"picture").as_bytes().repeat(40);
+        zip(&[
+            ("document.json", &document, 8, packed(&document, 1)),
+            ("container.json", b"{}", 0, b"{}".to_vec()),
+            ("cache/bodies.bin", &cache, 8, packed(&cache, 6)),
+            ("cache/thumbnail.png", &picture, 0, picture.clone()),
+        ])
+    }
+
+    fn restore(content: &[u8]) -> Option<Vec<u8>> {
+        let split = split(content)?;
+        let stored = split.pieces.concat();
+        Some(join(&split.parts, &stored, content.len() as u64).unwrap())
+    }
+
+    /// If this fails, archives that are stored already cannot be restored any
+    /// more. Do not update the values to make it pass: give the new encoder
+    /// its own numbers, and keep the old one.
+    #[test]
+    fn golden_encoder() {
+        let raw = [text(20_000, 1), vec![0; 300_000], text(20_000, 2)].concat();
+        let all: Vec<u8> = (1..=9).flat_map(|level| packed(&raw, level)).collect();
+        assert_eq!(all.len(), GOLDEN_LEN);
+        assert_eq!(blake3::hash(&all).to_string(), GOLDEN_ENCODER);
+    }
+
+    /// If this fails, archives are stored in another way, and the same file
+    /// gets another address.
+    #[test]
+    fn golden_archive() {
+        let blob = describe(&design(1));
+        let encodings: Vec<u64> = blob.parts.iter().map(|p| p.encoding).collect();
+        assert_eq!(encodings, [1, 6, 0]);
+        let hash = crate::object::Kind::Blob.hash(&blob.encode());
+        assert_eq!(hash.to_string(), GOLDEN_ARCHIVE);
+        let back = crate::object::Blob::decode(&blob.encode()).unwrap();
+        assert_eq!(back, blob);
+    }
+
+    const GOLDEN_LEN: usize = 3_837_797;
+    const GOLDEN_ENCODER: &str = "668aee8d4b4e902cb3787db8043c48cfe01c054bf9165bacde9448777572630c";
+    const GOLDEN_ARCHIVE: &str = "ef6641e896c7e5a28ef3ca2e76cf7d9a99296ee8d2936baf32d7422f1fe3cca7";
+
+    #[test]
+    fn an_edit_of_one_member_keeps_the_others() {
+        let (a, b) = (design(1), design(2));
+        assert_eq!(restore(&a).unwrap(), a);
+        let (a, b) = (describe(&a), describe(&b));
+        let kept = b.chunks.iter().filter(|c| a.chunks.contains(c)).count();
+        // The cache and the picture; not the document and the frame.
+        assert!(kept >= b.chunks.len() - 4, "{kept} of {}", b.chunks.len());
+    }
+
+    #[test]
+    fn members_from_other_encoders_are_kept_as_they_are() {
+        let raw = text(3000, 1);
+        // Two streams that no level gives: cut into blocks elsewhere.
+        let mut state = Deflate::new(6, false, 15);
+        let mut foreign = vec![0; raw.len()];
+        state
+            .compress(&raw[..5000], &mut foreign, DeflateFlush::FullFlush)
+            .unwrap();
+        let at = state.total_out() as usize;
+        state
+            .compress(&raw[5000..], &mut foreign[at..], DeflateFlush::Finish)
+            .unwrap();
+        foreign.truncate(state.total_out() as usize);
+        let good = packed(&raw, 6);
+        let content = zip(&[("a", &raw, 8, foreign), ("b", &raw, 8, good)]);
+        let encodings: Vec<u64> = split(&content)
+            .unwrap()
+            .parts
+            .iter()
+            .map(|p| p.encoding)
+            .collect();
+        assert_eq!(encodings, [AS_IS, 6]);
+        assert_eq!(restore(&content).unwrap(), content);
+        assert_eq!(
+            Archive::open(&content)
+                .unwrap()
+                .read("a", raw.len())
+                .unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn damaged_archives_come_back_as_they_were() {
+        let content = design_of(60, 1);
+        for cut in (0..content.len()).step_by(97) {
+            let cut = &content[..cut];
+            assert!(restore(cut).is_none_or(|back| back == cut));
+        }
+        // Every byte of the directory, and some of the data.
+        let directory = content.len() - 300..content.len();
+        for at in directory.chain((0..content.len()).step_by(499)) {
+            for value in [0, 1, 0x7f, 0xff] {
+                let mut bad = content.clone();
+                bad[at] = value;
+                assert!(restore(&bad).is_none_or(|back| back == bad), "{at}");
+                if let Some(archive) = Archive::open(&bad) {
+                    let names: Vec<String> = archive.names().map(str::to_owned).collect();
+                    for name in names {
+                        archive.read(&name, 1 << 20);
+                    }
+                }
+            }
+        }
+        for text in ["", "PK\x03\x04", "PK\x05\x06"] {
+            assert!(split(text.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_member_must_be_what_the_archive_says() {
+        let raw = text(300, 1);
+        let mut content = zip(&[
+            ("a", &raw, 8, packed(&raw, 6)),
+            ("a", &raw, 8, packed(&raw, 6)),
+        ]);
+        // Which of two would a design tool read?
+        assert!(
+            Archive::open(&content)
+                .unwrap()
+                .read("a", raw.len())
+                .is_none()
+        );
+        content = zip(&[("a", &raw, 8, packed(&raw, 6))]);
+        let read = |content: &[u8], limit| Archive::open(content).unwrap().read("a", limit);
+        assert!(read(&content, raw.len()).is_some());
+        assert!(read(&content, raw.len() - 1).is_none());
+        let other = text(300, 2);
+        let wrong = zip(&[("a", &other, 8, packed(&raw, 6))]);
+        assert!(read(&wrong, raw.len()).is_none(), "checksum");
+    }
+
+    #[test]
+    fn hostile_parts_do_not_panic() {
+        let stored = [1; 100];
+        let part = |before, size, encoding| Part {
+            before,
+            size,
+            encoding,
+        };
+        for parts in [
+            vec![part(u64::MAX, 1, 0)],
+            vec![part(0, u64::MAX, 0), part(0, 2, 0)],
+            vec![part(0, 101, 0)],
+            vec![part(0, 10, 10)],
+            vec![part(0, 10, u64::MAX)],
+            vec![part(95, 10, 0)],
+        ] {
+            assert_eq!(join(&parts, &stored, 100), None);
+        }
+        assert_eq!(join(&[part(0, 100, 0)], &stored, 50), None);
+        assert_eq!(join(&[part(0, 100, 0)], &stored, 100).unwrap(), stored);
+    }
+}

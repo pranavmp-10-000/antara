@@ -18,10 +18,10 @@ use crate::{Error, Hash, Index, IndexEntry, REPO_DIR, Result, fsutil};
 pub const DEFAULT_BRANCH: &str = "main";
 
 /// Layout version of the repository directory. 1 had neither packs nor
-/// compression, 2 no differences between objects. Both are still read, and the
-/// first change makes them 3.
-const FORMAT: &str = "3";
-const OLD_FORMATS: [&str; 2] = ["1", "2"];
+/// compression, 2 no differences between objects, 3 stored archives whole. All
+/// are still read, and the first change makes them 4.
+const FORMAT: &str = "4";
+const OLD_FORMATS: [&str; 3] = ["1", "2", "3"];
 
 /// Limits that stop a hostile tree object from exhausting memory.
 const MAX_ENTRIES: usize = 5_000_000;
@@ -419,6 +419,9 @@ impl Repo {
         let mut index = self.index()?;
         let clock = Clock::read(&self.dir.join("tmp"));
         let mut batch = self.store.batch();
+        // Only to recognize content, so a damaged history does not matter.
+        let head = self.head_commit().ok().flatten();
+        let head = self.commit_files(head.as_ref()).unwrap_or_default();
         for path in paths {
             if let Some(other) = self.worktree.nested_repo(path) {
                 return Err(Error::Refused(format!(
@@ -458,7 +461,9 @@ impl Repo {
                     continue;
                 }
                 if let Some((mode, content)) = self.worktree.read(&path)? {
-                    let hash = batch.put_file(&content)?;
+                    let known = [head.get(&path), index.entries.get(&path)];
+                    let known: Vec<Hash> = known.into_iter().flatten().map(|e| e.hash).collect();
+                    let hash = batch.put_file_like(&content, &known)?;
                     index.insert(&path, IndexEntry { mode, hash });
                     if clock.settled(&stat) {
                         index.stats.insert(path, stat);

@@ -2,6 +2,7 @@
 
 mod commands;
 mod design;
+mod geometry;
 mod raw;
 mod render;
 mod text;

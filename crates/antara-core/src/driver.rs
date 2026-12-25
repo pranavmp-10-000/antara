@@ -167,19 +167,23 @@ pub fn compare(
         }
         out.push(record);
     }
-    // Files first, parts before the nets between them, `R9` before `R10`.
-    let rank = |kind: &str| match kind {
+    // Files first, then what others follow from: parameters before features,
+    // parts before the nets between them. `R9` before `R10`.
+    let rank = |r: &Record| match r.object_kind.as_str() {
         "file" => 0,
-        "net" => 2,
-        "routing" => 3,
-        "drawing" | "page" => 4,
-        _ => 1,
+        "parameter" => 1,
+        "dimension" => 2,
+        "sketch" if r.kind == Kind::Derived => 4,
+        "net" => 5,
+        "routing" => 6,
+        "drawing" | "page" => 7,
+        _ => 3,
     };
     out.sort_by_cached_key(|r| {
         (
             r.file.clone(),
             r.class,
-            rank(&r.object_kind),
+            rank(r),
             natural(&r.name),
             r.object.clone(),
         )

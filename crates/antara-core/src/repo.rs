@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::archive::Content;
 use crate::gc::Plan;
 use crate::index::{Clock, Stat, is_under, under};
 use crate::object::{Commit, Kind, Mode, Tree, TreeEntry};
@@ -481,7 +482,7 @@ impl Repo {
         let mut index = self.index()?;
         let clock = Clock::read(&self.dir.join("tmp"));
         let mut status = Status {
-            staged: changes(&head, &index.entries),
+            staged: self.changed_files((&head, false), (&index.entries, false)),
             ..Status::default()
         };
         let mut learned = Vec::new();
@@ -618,7 +619,14 @@ impl Repo {
             .map(|c| self.entry_at(&c.tree, path))
             .transpose()?
             .flatten();
-        Ok(old != self.entry_at(&commit.tree, path)?)
+        let new = self.entry_at(&commit.tree, path)?;
+        Ok(old != new
+            && (old.is_none()
+                || new.is_none()
+                || self
+                    .commit_changes(commit)?
+                    .iter()
+                    .any(|(changed, _)| is_under(changed, path))))
     }
 
     /// The tree entry at `path`; the empty path is the root itself.
@@ -645,7 +653,36 @@ impl Repo {
     /// Files a commit changed relative to its first parent.
     pub fn commit_changes(&self, commit: &Commit) -> Result<Vec<(String, Change)>> {
         let old = self.commit_files(commit.parents.first())?;
-        Ok(changes(&old, &self.tree_files(&commit.tree)?))
+        let new = self.tree_files(&commit.tree)?;
+        Ok(self.changed_files((&old, false), (&new, false)))
+    }
+
+    /// Lists the files that differ between two snapshots, in path order.
+    pub fn changes(&self, old: &Snapshot, new: &Snapshot) -> Vec<(String, Change)> {
+        self.changed_files((&old.files, old.working), (&new.files, new.working))
+    }
+
+    /// The same content can have two blobs, because older versions stored
+    /// archives whole. That is not a change.
+    fn changed_files(&self, old: (&Files, bool), new: (&Files, bool)) -> Vec<(String, Change)> {
+        let mut out = differences(old.0, new.0);
+        out.retain(|(path, change)| {
+            let (Some(a), Some(b)) = (old.0.get(path), new.0.get(path)) else {
+                return true;
+            };
+            let content = |entry: &IndexEntry, working| match self.store.blob(&entry.hash) {
+                Ok(blob) => Some(blob.content),
+                Err(_) if working => {
+                    let read = self.worktree.read(path).ok()??;
+                    Some(content_hash(&read.1))
+                }
+                Err(_) => None,
+            };
+            let same =
+                a.mode == b.mode && content(a, old.1).is_some_and(|c| Some(c) == content(b, new.1));
+            *change != Change::Modified || !same
+        });
+        out
     }
 
     /// Creates a branch at `commit`.
@@ -1072,6 +1109,17 @@ impl Repo {
         self.store.read_file(&entry.hash).map(Some)
     }
 
+    /// Reads a file of a snapshot to look into it; `None` if it is not there.
+    pub fn read_content(&self, snapshot: &Snapshot, path: &str) -> Result<Option<Content>> {
+        if snapshot.working {
+            let bytes = self.read(snapshot, path)?;
+            let parts = vec![];
+            return Ok(bytes.map(|bytes| Content { bytes, parts }));
+        }
+        let entry = snapshot.files.get(path);
+        entry.map(|e| self.store.read_content(&e.hash)).transpose()
+    }
+
     /// Size of a file of a snapshot in bytes; `None` if it is not there.
     pub fn size(&self, snapshot: &Snapshot, path: &str) -> Result<Option<u64>> {
         let Some(entry) = snapshot.files.get(path) else {
@@ -1282,8 +1330,8 @@ fn at(chunks: &[Hash], n: i64) -> Option<Hash> {
     usize::try_from(n).ok().and_then(|n| chunks.get(n)).copied()
 }
 
-/// Lists the files that differ between two snapshots, in path order.
-pub fn changes(old: &Files, new: &Files) -> Vec<(String, Change)> {
+/// Lists the files whose entries differ, in path order.
+fn differences(old: &Files, new: &Files) -> Vec<(String, Change)> {
     let paths: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     let change = |path: &String| match (old.get(path), new.get(path)) {
         (None, _) => Some(Change::Added),

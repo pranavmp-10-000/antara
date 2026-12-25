@@ -9,9 +9,9 @@ use serde_json::Value;
 use crate::document::number;
 
 /// Share by which a measured volume, area or mass can differ without a change.
-const SHARE: f64 = 1e-6;
+const SHARE: f64 = 1e-9;
 /// Distance that does not count, in millimetres.
-const DISTANCE: f64 = 1e-4;
+const DISTANCE: f64 = 1e-6;
 
 /// One body of a design.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +69,13 @@ fn body(value: &Value) -> Option<Body> {
 }
 
 impl Report {
+    /// The first feature that fails. Its bodies can be missing or old, so
+    /// finding no difference would mean little.
+    pub fn failed(&self) -> Option<&str> {
+        let failed = self.features.iter().find(|f| f.2.is_some());
+        failed.map(|f| f.1.as_str())
+    }
+
     /// Reads the JSON that `eval` prints; `None` if it is not a report, or if
     /// a body in it was not measured.
     pub fn read(json: &[u8]) -> Option<Report> {
@@ -120,15 +127,11 @@ fn object(body: &Body) -> Object {
         let all: Vec<String> = p.iter().map(|n| short(*n)).collect();
         Field::Text(format!("({}) mm", all.join(", ")))
     };
-    let volume = Field::Volume((volume * 1e3).round() as i64);
+    let volume = Field::Volume((volume * 1e6).round() as i64);
     let (what, place_class) = (Class::Functional, Class::Placement);
     let fields = [
         ("volume", what, volume),
-        (
-            "area",
-            what,
-            Field::Area((area * 1e3).round() as i64 * 1000),
-        ),
+        ("area", what, Field::Area((area * 1e6).round() as i64)),
         ("mass", what, Field::Text(format!("{} g", short(mass)))),
         (
             "size",
@@ -162,9 +165,9 @@ fn object(body: &Body) -> Object {
     }
 }
 
-/// Four decimals, which is as far as measurements are compared.
+/// Six decimals, which is as far as measurements are compared.
 fn short(n: f64) -> String {
-    number((n * 1e4).round() / 1e4)
+    number((n * 1e6).round() / 1e6)
 }
 
 /// What changed in the evaluated design.
@@ -256,9 +259,9 @@ mod tests {
     #[test]
     fn ignores_noise_and_reports_changes() {
         let old = report("Body1", 1000.0, 0.0, "null");
-        assert!(fields(&old, &report("Body1", 1000.0009, 0.00009, "null")).is_empty());
+        assert!(fields(&old, &report("Body1", 1000.0000009, 0.0000009, "null")).is_empty());
         assert_eq!(
-            fields(&old, &report("Body1", 1000.01, 0.0, "null")),
+            fields(&old, &report("Body1", 1000.0001, 0.0, "null")),
             ["Body1 volume"]
         );
         assert_eq!(

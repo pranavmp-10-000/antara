@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::archive::{Part, Split};
+use crate::archive::{Content, Part, Split};
 use crate::gc::Recent;
 use crate::object::{Blob, Commit, Kind, Tree};
 use crate::pack::{MAX_PACK, Pack, PackWriter, Stored};
@@ -447,10 +447,32 @@ impl Store {
     /// Rebuilds a file's exact content.
     pub fn read_file(&self, hash: &Hash) -> Result<Vec<u8>> {
         let blob = self.blob(hash)?;
+        self.join(hash, &blob, self.pieces(&blob)?)
+    }
+
+    /// Reads a file to look into it. An archive stays in pieces, because
+    /// packing its members again takes most of the time.
+    pub fn read_content(&self, hash: &Hash) -> Result<Content> {
+        let blob = self.blob(hash)?;
+        let (bytes, parts) = (self.pieces(&blob)?, blob.parts.clone());
+        let content = Content { bytes, parts };
+        if !blob.parts.is_empty() && content.archive().is_some() {
+            return Ok(content);
+        }
+        let (bytes, parts) = (self.join(hash, &blob, content.bytes)?, vec![]);
+        Ok(Content { bytes, parts })
+    }
+
+    /// The content of all chunks.
+    fn pieces(&self, blob: &Blob) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for chunk in &blob.chunks {
             out.extend_from_slice(&self.get(Kind::Chunk, chunk)?);
         }
+        Ok(out)
+    }
+
+    fn join(&self, hash: &Hash, blob: &Blob, mut out: Vec<u8>) -> Result<Vec<u8>> {
         let bad = || Error::Corrupt(format!("blob {hash}: chunks do not match the file"));
         if !blob.parts.is_empty() {
             out = archive::join(&blob.parts, &out, blob.size).ok_or_else(bad)?;
@@ -768,6 +790,31 @@ mod tests {
         std::fs::write(dir.path().join("a.sc"), &content).unwrap();
         repo.add(&["a.sc".into()], false).unwrap();
         assert!(clean(&repo));
+
+        // Both forms in one history are the same file.
+        std::fs::write(dir.path().join("a.sc"), design(2)).unwrap();
+        repo.add(&["a.sc".into()], false).unwrap();
+        repo.commit("a", 2, "edit").unwrap();
+        std::fs::write(dir.path().join("a.sc"), &content).unwrap();
+        let snapshot = |rev: &str| {
+            let commit = repo.resolve(rev).unwrap();
+            repo.snapshot_commit(Some(&commit)).unwrap()
+        };
+        let working = repo.snapshot_working().unwrap();
+        assert!(repo.changes(&snapshot("HEAD~1"), &working).is_empty());
+        repo.add(&["a.sc".into()], false).unwrap();
+        repo.commit("a", 3, "back").unwrap();
+        assert_eq!(repo.index().unwrap().entries["a.sc"].hash, new);
+        assert!(
+            repo.changes(&snapshot("HEAD~2"), &snapshot("HEAD"))
+                .is_empty()
+        );
+        assert_eq!(
+            repo.changes(&snapshot("HEAD~1"), &snapshot("HEAD")).len(),
+            1
+        );
+        repo.unstage(&["a.sc".into()], Some(&repo.resolve("HEAD~2").unwrap()))
+            .unwrap();
 
         // Adding it again also restores it.
         std::fs::remove_file(repo.store.path(&old)).ok();

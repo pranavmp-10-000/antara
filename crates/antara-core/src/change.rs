@@ -93,7 +93,7 @@ pub enum Field {
     Angle(i64),
     /// Square micrometres.
     Area(i64),
-    /// Thousandths of a cubic millimetre.
+    /// Millionths of a cubic millimetre.
     Volume(i64),
     /// Several texts.
     List(Vec<String>),

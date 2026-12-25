@@ -132,27 +132,54 @@ fn leaves(value: &Value, path: &str, visit: &mut dyn FnMut(&str)) {
     }
 }
 
-/// Whatever SolidCraft writes into a design, a change of it must show up.
+/// A document with one edit.
+fn edited(document: &Document, edit: impl FnOnce(&mut Value)) -> Document {
+    let mut root = Value::Object(document.root.clone());
+    edit(&mut root);
+    let Value::Object(root) = root else {
+        unreachable!()
+    };
+    let mut out = document.clone();
+    out.root = root;
+    out
+}
+
+fn important(old: &Document, new: &Document) -> Vec<String> {
+    let records = compare("a.sc", Some(old.clone()), Some(new.clone()));
+    let shown = records.iter().filter(|r| r.class <= Class::Placement);
+    shown.map(line).collect()
+}
+
+fn add_param(root: &mut Value, name: &str, expr: &str) {
+    let param = json!({"name": name, "expr": expr, "unit": "mm", "model": false});
+    root["params"].as_array_mut().unwrap().push(param);
+}
+
+fn move_hole(root: &mut Value) {
+    let x = &mut root["features"][2]["sketch"]["points"][1]["pos"][0];
+    *x = json!(x.as_f64().unwrap() + 5.0);
+}
+
+/// Whatever SolidCraft writes into a design, a change of it must show up, also
+/// beside other changes: in the same object, and elsewhere.
 #[test]
 fn no_value_can_change_unnoticed() {
     let mut count = 0;
     for name in ["base.sc", "looks.sc", "hinge-format-101.solidcraft"] {
         let old = load(name);
         let root = Value::Object(old.root.clone());
+        let other = edited(&old, |root| add_param(root, "unrelated", "1 mm"));
         leaves(&root, "", &mut |path| {
-            let mut root = root.clone();
-            let value = root.pointer_mut(path).unwrap();
-            *value = match &*value {
-                Value::Number(n) => json!(n.as_f64().unwrap() + 0.001),
-                Value::String(s) => json!(format!("{s}x")),
-                Value::Bool(b) => json!(!b),
-                _ => json!("new"),
+            let mutate = |root: &mut Value| {
+                let value = root.pointer_mut(path).unwrap();
+                *value = match &*value {
+                    Value::Number(n) => json!(n.as_f64().unwrap() + 0.001),
+                    Value::String(s) => json!(format!("{s}x")),
+                    Value::Bool(b) => json!(!b),
+                    _ => json!("new"),
+                };
             };
-            let Value::Object(root) = root else {
-                unreachable!()
-            };
-            let mut new = old.clone();
-            new.root = root;
+            let new = edited(&old, mutate);
             let records = compare("a.sc", Some(old.clone()), Some(new.clone()));
             assert!(!records.is_empty(), "{name}{path}");
             // What builds the part must not be filed under metadata.
@@ -168,17 +195,170 @@ fn no_value_can_change_unnoticed() {
                 "format",
                 "name_kept",
             ];
-            if builds.iter().any(|b| path.starts_with(b)) && !aside.iter().any(|a| path.contains(a))
-            {
-                assert!(
-                    records.iter().any(|r| r.class <= Class::Placement),
-                    "{name}{path}"
-                );
+            let builds = builds.iter().any(|b| path.starts_with(b))
+                && !aside.iter().any(|a| path.contains(a));
+            if builds {
+                assert!(!important(&old, &new).is_empty(), "{name}{path}");
+                // The same lines, and one for the other change.
+                let both = important(&old, &edited(&other, mutate));
+                for line in important(&old, &new) {
+                    assert!(
+                        both.contains(&line),
+                        "{name}{path}: {line} is not in {both:?}"
+                    );
+                }
+            }
+            let sketch = path
+                .split("/sketch/")
+                .next()
+                .filter(|_| path.contains("/sketch/"));
+            // The number of a constraint means nothing by itself, and the value
+            // of one with a parameter is a copy.
+            let copy = path
+                .strip_suffix("/value")
+                .is_some_and(|constraint| root.pointer(&format!("{constraint}/param")).is_some());
+            let number = copy || path.contains("/constraints/") && path.ends_with("/id");
+            if let Some(feature) = sketch.filter(|_| builds && !number) {
+                // Another circle in the same sketch.
+                let circle = |root: &mut Value| {
+                    let curves = root
+                        .pointer_mut(&format!("{feature}/sketch/curves"))
+                        .unwrap();
+                    let circle = json!({"id": "c99", "type": "circle", "c": 0, "r": 1.0});
+                    curves.as_array_mut().unwrap().push(circle);
+                };
+                let alone = important(&old, &edited(&old, circle));
+                let both = important(&old, &edited(&edited(&old, mutate), circle));
+                assert_ne!(alone, both, "{name}{path}");
             }
             count += 1;
         });
     }
     assert!(count > 300, "{count}");
+}
+
+#[test]
+fn a_move_shows_beside_other_changes_and_without_a_false_cause() {
+    let old = load("base.sc");
+    let moved = "modify sketch Sketch2: geometry: … > …";
+    let new = edited(&old, |root| {
+        move_hole(root);
+        add_param(root, "unrelated", "1 mm");
+    });
+    assert!(important(&old, &new).contains(&moved.to_owned()));
+    let new = edited(&old, |root| {
+        move_hole(root);
+        let circle = json!({"id": "c9", "type": "circle", "c": 0, "r": 1.0});
+        root["features"][2]["sketch"]["curves"]
+            .as_array_mut()
+            .unwrap()
+            .push(circle);
+    });
+    assert!(important(&old, &new).contains(&moved.to_owned()));
+}
+
+#[test]
+fn a_reference_is_more_than_its_name() {
+    let same = edited(&load("base.sc"), |root| {
+        root["features"][0]["name"] = json!("Hole");
+        root["features"][2]["name"] = json!("Hole");
+    });
+    let new = edited(&same, |root| {
+        root["features"][3]["sketch"] = json!(1);
+        add_param(root, "a", "1 mm");
+    });
+    let shown = important(&same, &new);
+    let wanted = "modify feature Extrude2: sketch: Hole (#3) > Hole (#1)";
+    assert!(shown.contains(&wanted.to_owned()), "{shown:?}");
+}
+
+#[test]
+fn a_parameter_without_a_known_value_is_not_forgotten() {
+    let with = |a: &str| {
+        edited(&load("base.sc"), |root| {
+            add_param(root, "a", a);
+            add_param(root, "b", "max(a, 2 mm)");
+            add_param(root, "c", "b + 1 mm");
+            add_param(root, "d", "max(1 mm, 2 mm)");
+        })
+    };
+    assert_eq!(
+        important(&with("1 mm"), &with("9 mm")),
+        [
+            "modify parameter a: value: 1 mm > 9 mm",
+            "derived parameter b: depends on: - > a",
+            "derived parameter c: depends on: - > b",
+        ]
+    );
+}
+
+#[test]
+fn an_edit_shows_although_the_format_is_newer() {
+    let old = edited(&load("base.sc"), |root| {
+        root["format"] = json!("solidcraft/90");
+        root["features"][4]
+            .as_object_mut()
+            .unwrap()
+            .remove("suppressed");
+    });
+    let new = edited(&load("base.sc"), |root| {
+        root["features"][4]["suppressed"] = json!(true);
+        root["features"][4]["new_setting"] = json!(true);
+    });
+    assert_eq!(
+        important(&old, &new),
+        ["modify feature Box1: suppressed: - > true"]
+    );
+}
+
+#[test]
+fn small_values_and_odd_keys_count() {
+    let old = edited(&load("base.sc"), |root| {
+        root["sheet"] = json!({"tolerance": 1e-10, "A": {"B": 1}, "A.B": 1, "n": 40.0});
+    });
+    let set = |path: &str, value: Value| {
+        let new = edited(&old, |root| {
+            *root.pointer_mut(path).unwrap() = value;
+            add_param(root, "a", "1 mm");
+        });
+        important(&old, &new).len()
+    };
+    assert_eq!(set("/sheet/tolerance", json!(9e-10)), 2);
+    assert_eq!(set("/sheet/A/B", json!(2)), 2);
+    assert_eq!(set("/sheet/A.B", json!(2)), 2);
+    assert_eq!(set("/sheet/n", json!(40.000_000_000_000_01)), 1, "noise");
+}
+
+/// A long key around many values must not cost the product of the two.
+#[test]
+fn long_keys_and_names_stay_cheap() {
+    let long = "k".repeat(100_000);
+    let many: serde_json::Map<String, Value> =
+        (0..20_000).map(|n| (format!("a{n}"), json!(n))).collect();
+    // Keys that are short each, but not together.
+    let mut deep = json!(many);
+    for _ in 0..100 {
+        deep = json!({ "k".repeat(60): deep });
+    }
+    let design = |component: i64, sheet: Value| {
+        edited(&load("base.sc"), |root| {
+            let place = |n| json!({"id": n, "component": component, "name": "x"});
+            root["sheet"] = sheet;
+            root["components"] = json!([{"id": 1, "name": long}, {"id": 2, "name": "b"}]);
+            root["occurrences"] = (0..20_000).map(place).collect();
+        })
+    };
+    let wide = json!({ long.clone(): many });
+    for sheet in [wide, deep] {
+        let (old, new) = (design(2, json!({})), design(1, sheet));
+        let records = compare("a.sc", Some(old), Some(new));
+        let text = |f: &Option<Field>| show(f).len();
+        let size: usize = records
+            .iter()
+            .map(|r| text(&r.old) + text(&r.new) + r.field.as_ref().map_or(0, String::len))
+            .sum();
+        assert!(records.len() > 20_000 && size < 10_000_000, "{size}");
+    }
 }
 
 #[test]

@@ -11,6 +11,7 @@
 //! A list of [`Part`]s says how to put the file together again.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
 
@@ -73,64 +74,179 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(*raw)).ok()
 }
 
+/// What the directory says about a member.
+struct Entry {
+    header: usize,
+    packed: usize,
+    method: usize,
+    size: usize,
+    crc: usize,
+    name: String,
+}
+
+/// Reads the directory at the end of an archive, or of its frame. In a frame
+/// it is not where the archive says, because the members before it are gone.
+fn directory(bytes: &[u8], is_frame: bool) -> Option<Vec<Entry>> {
+    const END: usize = 22;
+    let last = bytes.len().checked_sub(END)?;
+    let end = (last.saturating_sub(0xffff)..=last).rev().find(|at| {
+        bytes[*at..].starts_with(b"PK\x05\x06")
+            && u16_at(bytes, at + 20) == Some(bytes.len() - at - END)
+    })?;
+    let count = u16_at(bytes, end + 10)?;
+    let mut at = match is_frame {
+        true => end.checked_sub(u32_at(bytes, end + 12)?)?,
+        false => u32_at(bytes, end + 16)?,
+    };
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if !bytes.get(at..)?.starts_with(b"PK\x01\x02") {
+            return None;
+        }
+        let name_end = at + 46 + u16_at(bytes, at + 28)?;
+        out.push(Entry {
+            header: u32_at(bytes, at + 42)?,
+            packed: u32_at(bytes, at + 20)?,
+            method: u16_at(bytes, at + 10)?,
+            size: u32_at(bytes, at + 24)?,
+            crc: u32_at(bytes, at + 16)?,
+            name: String::from_utf8_lossy(bytes.get(at + 46..name_end)?).into_owned(),
+        });
+        at = name_end + u16_at(bytes, at + 30)? + u16_at(bytes, at + 32)?;
+    }
+    Some(out)
+}
+
+/// Where the data of a member starts, if its header is at `header`.
+fn data_start(bytes: &[u8], header: usize) -> Option<usize> {
+    if !bytes.get(header..)?.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    Some(header + 30 + u16_at(bytes, header + 26)? + u16_at(bytes, header + 28)?)
+}
+
 /// Finds the members through the directory at the end, in the order of their
 /// data. For storage, whatever this gets wrong ends up in the frame, or in a
 /// part that is stored as it is; it cannot change the restored file.
 fn members(content: &[u8]) -> Option<Vec<Member>> {
-    const END: usize = 22;
     if !content.starts_with(b"PK\x03\x04") {
         return None;
     }
-    let last = content.len().checked_sub(END)?;
-    let end = (last.saturating_sub(0xffff)..=last).rev().find(|at| {
-        content[*at..].starts_with(b"PK\x05\x06")
-            && u16_at(content, at + 20) == Some(content.len() - at - END)
-    })?;
-    let count = u16_at(content, end + 10)?;
-    let mut at = u32_at(content, end + 16)?;
+    let member = |entry: Entry| {
+        let start = data_start(content, entry.header)?;
+        let end = start.checked_add(entry.packed)?;
+        (end <= content.len()).then_some(Member {
+            start,
+            end,
+            method: entry.method,
+            size: entry.size,
+            crc: entry.crc,
+            name: entry.name,
+        })
+    };
+    let entries = directory(content, false)?.into_iter();
+    let mut out: Vec<Member> = entries.map(member).collect::<Option<_>>()?;
+    out.sort_by_key(|m| (m.start, m.end));
+    Some(out)
+}
+
+/// The same for an archive that was taken apart, without putting it together.
+fn stored_members(parts: &[Part], stored: &[u8]) -> Option<Vec<Member>> {
+    let sum = |n: usize, p: &Part| n.checked_add(usize::try_from(p.size).ok()?);
+    let frame_at = parts.iter().try_fold(0, sum)?;
+    let frame = stored.get(frame_at..)?;
+    let mut entries = directory(frame, true)?;
+    entries.sort_by_key(|e| e.header);
+    let mut parts = parts.iter().peekable();
+    // Bytes of the archive that are not in the frame, the place in the frame
+    // where the last part was, and the content of the next one.
+    let (mut gone, mut last, mut next) = (0, 0, 0);
     let mut out = Vec::new();
-    for _ in 0..count {
-        if !content.get(at..)?.starts_with(b"PK\x01\x02") {
-            return None;
-        }
-        let name_end = at + 46 + u16_at(content, at + 28)?;
-        let name = String::from_utf8_lossy(content.get(at + 46..name_end)?).into_owned();
-        let header = u32_at(content, at + 42)?;
-        if !content.get(header..)?.starts_with(b"PK\x03\x04") {
-            return None;
-        }
-        let names = u16_at(content, header + 26)? + u16_at(content, header + 28)?;
-        let start = header + 30 + names;
-        let end = start.checked_add(u32_at(content, at + 20)?)?;
-        if end > content.len() {
+    for entry in entries {
+        let start = data_start(frame, entry.header.checked_sub(gone)?)?;
+        let part = parts.next_if(|p| {
+            entry.packed >= MIN && usize::try_from(p.before).is_ok_and(|n| last + n == start)
+        });
+        let (start, end, method) = match part {
+            Some(part) => {
+                gone += entry.packed;
+                last = start;
+                let start = next;
+                next += part.size as usize;
+                let as_is = part.encoding == AS_IS;
+                (start, next, if as_is { entry.method } else { 0 })
+            }
+            None => {
+                let start = frame_at + start;
+                (start, start.checked_add(entry.packed)?, entry.method)
+            }
+        };
+        if end > stored.len() {
             return None;
         }
         out.push(Member {
             start,
             end,
-            method: u16_at(content, at + 10)?,
-            size: u32_at(content, at + 24)?,
-            crc: u32_at(content, at + 16)?,
-            name,
+            method,
+            size: entry.size,
+            crc: entry.crc,
+            name: entry.name,
         });
-        at = name_end + u16_at(content, at + 30)? + u16_at(content, at + 32)?;
     }
-    out.sort_by_key(|m| (m.start, m.end));
-    Some(out)
+    parts.next().is_none().then_some(out)
+}
+
+/// The content of a file; an archive can still be in pieces.
+pub struct Content {
+    /// The file, or the content of all pieces.
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) parts: Vec<Part>,
+}
+
+impl Content {
+    /// The archive in the file; `None` if it is something else.
+    pub fn archive(&self) -> Option<Archive<'_>> {
+        if self.parts.is_empty() {
+            return Archive::open(&self.bytes);
+        }
+        Some(Archive::new(
+            &self.bytes,
+            stored_members(&self.parts, &self.bytes)?,
+        ))
+    }
+
+    /// The bytes of a file that is not an archive, or was not taken apart.
+    pub fn whole(&self) -> Option<&[u8]> {
+        self.parts.is_empty().then_some(&self.bytes)
+    }
 }
 
 /// An archive to read members from.
 pub struct Archive<'a> {
     content: &'a [u8],
     members: Vec<Member>,
+    /// Place of each member; `None` for names that are there twice.
+    names: HashMap<String, Option<usize>>,
 }
 
 impl<'a> Archive<'a> {
     /// Opens a ZIP archive; `None` if the content is not one, or a kind that
     /// design tools do not write, such as ZIP64.
     pub fn open(content: &'a [u8]) -> Option<Archive<'a>> {
-        let members = members(content)?;
-        Some(Archive { content, members })
+        Some(Archive::new(content, members(content)?))
+    }
+
+    fn new(content: &'a [u8], members: Vec<Member>) -> Archive<'a> {
+        let mut names = HashMap::new();
+        for (n, member) in members.iter().enumerate() {
+            let entry = names.entry(member.name.clone());
+            entry.and_modify(|e| *e = None).or_insert(Some(n));
+        }
+        Archive {
+            content,
+            members,
+            names,
+        }
     }
 
     /// Names of the members, in the order of their data.
@@ -141,10 +257,7 @@ impl<'a> Archive<'a> {
     /// Unpacks the only member with this name; `None` if there is not exactly
     /// one, or if it is damaged or larger than `limit`.
     pub fn read(&self, name: &str, limit: usize) -> Option<Vec<u8>> {
-        let mut found = self.members.iter().filter(|m| m.name == name);
-        let (Some(member), None) = (found.next(), found.next()) else {
-            return None;
-        };
+        let member = &self.members[(*self.names.get(name)?)?];
         let packed = &self.content[member.start..member.end];
         let content = match member.method {
             0 if packed.len() == member.size && member.size <= limit => packed.to_vec(),
@@ -377,9 +490,24 @@ pub(crate) mod tests {
         ])
     }
 
+    /// Everything that can be read from an archive.
+    fn all(archive: Option<Archive>) -> Option<Vec<(String, Option<Vec<u8>>)>> {
+        let archive = archive?;
+        let read = |name: &str| (name.to_owned(), archive.read(name, 1 << 20));
+        Some(archive.names().map(read).collect())
+    }
+
     fn restore(content: &[u8]) -> Option<Vec<u8>> {
         let split = split(content)?;
         let stored = split.pieces.concat();
+        // In pieces, it either reads the same, or not at all.
+        let pieces = Content {
+            bytes: stored.clone(),
+            parts: split.parts.clone(),
+        };
+        if let Some(found) = all(pieces.archive()) {
+            assert_eq!(Some(found), all(Archive::open(content)));
+        }
         Some(join(&split.parts, &stored, content.len() as u64).unwrap())
     }
 
@@ -415,6 +543,10 @@ pub(crate) mod tests {
     fn an_edit_of_one_member_keeps_the_others() {
         let (a, b) = (design(1), design(2));
         assert_eq!(restore(&a).unwrap(), a);
+        let split = split(&a).unwrap();
+        let (bytes, parts) = (split.pieces.concat(), split.parts);
+        let pieces = Content { bytes, parts };
+        assert_eq!(all(pieces.archive()).unwrap().len(), 4);
         let (a, b) = (describe(&a), describe(&b));
         let kept = b.chunks.iter().filter(|c| a.chunks.contains(c)).count();
         // The cache and the picture; not the document and the frame.

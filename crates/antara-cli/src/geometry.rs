@@ -6,7 +6,7 @@ use std::process::Command;
 
 use antara_core::change::{Class, Field, Kind, Record};
 use antara_core::driver::{Driver, Source};
-use antara_core::repo::{Change, Snapshot, changes};
+use antara_core::repo::{Change, Snapshot};
 use antara_core::{Error, REPO_DIR, Repo, Result, is_under};
 use antara_solidcraft::SolidCraft;
 use antara_solidcraft::geometry::{Report, compare};
@@ -66,7 +66,8 @@ pub fn records(
     new: &Snapshot,
     files: &[String],
 ) -> Result<Vec<Record>> {
-    let designs: Vec<String> = changes(&old.files, &new.files)
+    let designs: Vec<String> = repo
+        .changes(old, new)
         .into_iter()
         .filter(|(path, change)| *change == Change::Modified && SolidCraft.handles(path))
         .map(|(path, _)| path)
@@ -109,13 +110,25 @@ fn compare_all(
 ) -> Result<Vec<Record>> {
     let mut out = Vec::new();
     for path in designs {
+        let (a, b) = (Source::new(repo, old), Source::new(repo, new));
+        let partial =
+            SolidCraft::leaves_out_bodies(&a, path)? || SolidCraft::leaves_out_bodies(&b, path)?;
         let old = evaluate(&Source::new(repo, old), path, cache, work)?;
         let new = evaluate(&Source::new(repo, new), path, cache, work)?;
         let file = |class| Record::new(Kind::Derived, class, path, "file", "file", path);
         match (old, new) {
             (Ok(old), Ok(new)) => {
                 let found = compare(path, &old, &new);
-                if found.is_empty() {
+                let failed = old.failed().or(new.failed()).filter(|_| found.is_empty());
+                let why = match failed {
+                    Some(name) => Some(format!("{name} fails, so bodies can be missing")),
+                    None if partial => Some("the file leaves out bodies of linked designs".into()),
+                    None => None,
+                };
+                if let Some(why) = why {
+                    let why = Field::Text(format!("geometry: {why}"));
+                    out.push(file(Class::Functional).with("not compared", None, Some(why)));
+                } else if found.is_empty() {
                     out.push(file(Class::Metadata).with(SAME, None, None));
                 }
                 out.extend(found);

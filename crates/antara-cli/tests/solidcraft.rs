@@ -85,7 +85,7 @@ fn diff_status_and_history_speak_of_the_design() {
             "parameter wall           value 4 mm → 5 mm",
             "parameter width          result 40 mm → 50 mm",
             "dimension d1 of Sketch1  result 40 mm → 50 mm",
-            "sketch Sketch1           geometry follows the parameters",
+            "sketch Sketch1           geometry changed, as did parameters it uses",
         ]
     );
     s.commit("thicker");
@@ -189,7 +189,7 @@ fn geometry_is_measured_by_solidcraft() {
 
     s.write("a.sc", design("two"));
     let (out, _) = diff(&cli);
-    assert!(out.contains("evaluates to the same geometry"), "{out}");
+    assert!(out.contains("no difference measured"), "{out}");
     s.write("a.sc", design("fails"));
     let (out, _) = diff(&cli);
     assert!(

@@ -4,7 +4,9 @@
 //! them all: every key of the document becomes a field of some object, and the
 //! known ones only get a better name or class.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use antara_core::Hash;
 use antara_core::archive::Archive;
@@ -13,7 +15,7 @@ use antara_core::model::Object;
 use antara_core::store::content_hash;
 use serde_json::{Map, Value};
 
-use crate::expr::{self, Param};
+use crate::expr::{self, Param, Values};
 
 /// Largest document that is read; SolidCraft has the same limit.
 const MAX_DOCUMENT: usize = 256 << 20;
@@ -21,6 +23,14 @@ const MAX_DOCUMENT: usize = 256 << 20;
 const MAX_OTHERS: usize = 1 << 30;
 /// Longer texts are only compared, not shown.
 const MAX_TEXT: usize = 200;
+
+/// Longer names inside a path are cut.
+const MAX_NAME: usize = 64;
+/// Longer paths do not name a field; the thing they lead to is compared as a
+/// whole. So is the rest of a design whose paths take more than this together:
+/// a long key around many values would take the product of the two.
+const MAX_PATH: usize = 300;
+const MAX_PATHS: usize = 64 << 20;
 
 /// Keys that SolidCraft keeps for itself, or that describe the design without
 /// changing it.
@@ -88,30 +98,42 @@ fn is_cache(name: &str) -> bool {
 impl Document {
     /// Reads a container or a plain JSON design.
     pub fn read(content: &[u8]) -> Result<Document, String> {
+        if content.starts_with(b"PK") {
+            Document::from_archive(&Archive::open(content).ok_or("damaged archive")?)
+        } else {
+            Document::parse(content, BTreeMap::new(), BTreeMap::new())
+        }
+    }
+
+    /// Reads a container.
+    pub fn from_archive(archive: &Archive) -> Result<Document, String> {
         let mut drawings = BTreeMap::new();
         let mut others = BTreeMap::new();
-        let text = if content.starts_with(b"PK") {
-            let archive = Archive::open(content).ok_or("damaged archive")?;
-            let mut left = MAX_OTHERS;
-            for name in archive.names() {
-                if is_cache(name) || name == "document.json" {
-                    continue;
-                }
-                let member = archive.read(name, left);
-                let member = member.ok_or_else(|| format!("{name} is damaged or too large"))?;
-                left -= member.len();
-                let drawing = name.starts_with("drawings/") && name.ends_with(".json");
-                match drawing.then(|| serde_json::from_slice(&member)) {
-                    Some(Ok(value)) => drop(drawings.insert(name.to_owned(), value)),
-                    _ => drop(others.insert(name.to_owned(), content_hash(&member))),
-                }
+        let mut left = MAX_OTHERS;
+        for name in archive.names() {
+            if is_cache(name) || name == "document.json" {
+                continue;
             }
-            let document = archive.read("document.json", MAX_DOCUMENT);
-            document.ok_or("document.json is missing, damaged or too large")?
-        } else {
-            content.to_vec()
-        };
-        let root = serde_json::from_slice(&text).map_err(|e| format!("not a design: {e}"))?;
+            let member = archive.read(name, left);
+            let member = member.ok_or_else(|| format!("{name} is damaged or too large"))?;
+            left -= member.len();
+            let drawing = name.starts_with("drawings/") && name.ends_with(".json");
+            match drawing.then(|| serde_json::from_slice(&member)) {
+                Some(Ok(value)) => drop(drawings.insert(name.to_owned(), value)),
+                _ => drop(others.insert(name.to_owned(), content_hash(&member))),
+            }
+        }
+        let document = archive.read("document.json", MAX_DOCUMENT);
+        let document = document.ok_or("document.json is missing, damaged or too large")?;
+        Document::parse(&document, drawings, others)
+    }
+
+    fn parse(
+        text: &[u8],
+        drawings: BTreeMap<String, Value>,
+        others: BTreeMap<String, Hash>,
+    ) -> Result<Document, String> {
+        let root = serde_json::from_slice(text).map_err(|e| format!("not a design: {e}"))?;
         let Value::Object(root) = root else {
             return Err("not a design".into());
         };
@@ -163,7 +185,7 @@ impl Document {
             let constraints = feature.get("sketch").and_then(|s| s.get("constraints"));
             for constraint in constraints.and_then(Value::as_array).into_iter().flatten() {
                 if let Some(param) = constraint.get("param").and_then(Value::as_str) {
-                    let owner = (feature_id(feature), text(feature, "name").to_owned());
+                    let owner = (feature_id(feature), short(text(feature, "name")));
                     out.insert(param.to_owned(), owner);
                 }
             }
@@ -171,9 +193,37 @@ impl Document {
         out
     }
 
-    /// The value of every parameter that has a certain one.
-    pub fn values(&self) -> BTreeMap<String, f64> {
-        expr::evaluate(&self.params())
+    /// The parameters, evaluated.
+    pub fn values(&self) -> Values {
+        expr::evaluate(&self.params(), text(&self.root, "units"))
+    }
+
+    /// The parameters that the text in each feature names.
+    pub fn named_params(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let params = self.params();
+        let mut out = BTreeMap::new();
+        for feature in self.list("features") {
+            let mut names = BTreeSet::new();
+            for (key, value) in feature {
+                params_in(key, value, &params, &mut names);
+            }
+            out.insert(feature_id(feature), names);
+        }
+        out
+    }
+
+    /// The points, curves and constraints of each sketch by identity.
+    pub fn shapes(&self) -> BTreeMap<String, Shape> {
+        let sketch = |f: &Map<String, Value>| {
+            let content = f.get("sketch")?.as_object()?;
+            Some((feature_id(f), Shape::of(content)))
+        };
+        self.list("features").filter_map(sketch).collect()
+    }
+
+    /// Whether bodies of other designs were left out of the file.
+    pub fn leaves_out_bodies(&self) -> bool {
+        self.root.get("linked_bodies_left_out") == Some(&Value::Bool(true))
     }
 
     /// Takes over numbers from `other` that only differ by the noise of a
@@ -230,7 +280,7 @@ fn settle(new: &mut Value, old: &Value, marks: bool) {
         }
         (Value::Number(a), Value::Number(b)) => {
             if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64())
-                && (x - y).abs() <= 1e-9 * x.abs().max(1.0)
+                && (x - y).abs() <= (1e-9 * x.abs().max(y.abs())).max(1e-12)
                 && (a.is_f64() || b.is_f64())
             {
                 *a = b.clone();
@@ -262,11 +312,135 @@ fn settle(new: &mut Value, old: &Value, marks: bool) {
     }
 }
 
+/// The points, curves and constraints of a sketch. They refer to each other by
+/// place in a list; here, by identity.
+#[derive(Default)]
+pub struct Shape {
+    entries: BTreeMap<String, Value>,
+    /// Points that no curve uses, such as the centre of a hole.
+    loose: BTreeSet<String>,
+    /// What should be a list but is not.
+    odd: Vec<Value>,
+}
+
+impl Shape {
+    fn of(sketch: &Map<String, Value>) -> Shape {
+        let list = |key: &str| {
+            let list = sketch.get(key).and_then(Value::as_array);
+            list.map_or(&[][..], Vec::as_slice)
+        };
+        let (points, curves) = (list("points"), list("curves"));
+        let mut out = Shape::default();
+        let lists = ["points", "curves", "constraints"];
+        let lists = lists.iter().filter_map(|key| sketch.get(*key));
+        out.odd = lists.filter(|v| !v.is_array()).cloned().collect();
+        let mut used = HashSet::new();
+        for (kind, entries) in [
+            ("point", points),
+            ("curve", curves),
+            ("constraint", list("constraints")),
+        ] {
+            for (n, entry) in entries.iter().enumerate() {
+                let mut entry = entry.clone();
+                let id = entry.as_object().and_then(id_of).unwrap_or(n.to_string());
+                if let Value::Object(map) = &mut entry {
+                    // The value of a dimension comes from its parameter, or is
+                    // only measured.
+                    if map.contains_key("param") || map.get("driven") == Some(&Value::Bool(true)) {
+                        map.remove("value");
+                    }
+                    for (key, value) in map {
+                        let list = match (kind, key.as_str()) {
+                            ("curve", "a" | "b" | "c" | "m" | "apex" | "pts") => points,
+                            ("constraint", "p" | "q" | "center") => points,
+                            ("constraint", "a" | "b" | "c" | "l") => curves,
+                            _ => continue,
+                        };
+                        let at = value
+                            .as_array()
+                            .map_or(std::slice::from_ref(value), Vec::as_slice);
+                        let ids: Vec<Value> = at.iter().map(|at| name_at(list, at)).collect();
+                        if kind == "curve" {
+                            used.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                        }
+                        *value = Value::Array(ids);
+                    }
+                }
+                let mut key = format!("{kind} {id}");
+                while out.entries.contains_key(&key) {
+                    key.push('\'');
+                }
+                out.entries.insert(key, entry);
+            }
+        }
+        for point in points.iter().filter_map(Value::as_object).filter_map(id_of) {
+            if !used.contains(&point) {
+                out.loose.insert(point);
+            }
+        }
+        out
+    }
+
+    /// Whether something that both have is not the same, or a point came or
+    /// went that belongs to no curve.
+    pub fn moved(&self, new: &Shape) -> bool {
+        let both =
+            |(key, value): (&String, &Value)| new.entries.get(key).is_some_and(|v| v != value);
+        let lone = |a: &Shape, b: &Shape| {
+            let gone = |id: &&String| !b.entries.contains_key(&format!("point {id}"));
+            a.loose.iter().any(|id| gone(&id))
+        };
+        self.odd != new.odd || self.entries.iter().any(both) || lone(self, new) || lone(new, self)
+    }
+}
+
+/// The ID of the entry at a place in a list, or the place if there is none.
+fn name_at(list: &[Value], at: &Value) -> Value {
+    let n = at.as_u64().and_then(|n| usize::try_from(n).ok());
+    let id = n.and_then(|n| list.get(n)?.as_object().and_then(id_of));
+    id.map_or_else(|| at.clone(), Value::String)
+}
+
+/// Finds names of parameters in expressions.
+fn params_in(
+    key: &str,
+    value: &Value,
+    params: &BTreeMap<String, Param>,
+    out: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::String(_) if ["id", "name", "type"].contains(&key) => {}
+        Value::String(s) => {
+            let names = expr::words(s).filter(|w| params.contains_key(*w));
+            out.extend(names.map(str::to_owned));
+        }
+        Value::Array(list) => list.iter().for_each(|v| params_in(key, v, params, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| params_in(k, v, params, out)),
+        _ => {}
+    }
+}
+
+/// A name that is not too long to repeat.
+fn short(name: &str) -> String {
+    if name.len() <= MAX_NAME {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(MAX_NAME / 4).collect();
+    let hash = content_hash(name.as_bytes()).to_string();
+    format!("{start}…{}", &hash[..16])
+}
+
 /// Names of the things that others refer to by number. With a second document,
 /// the names of both, so that a new name of a component does not look like a
 /// change of all that refers to it.
 #[derive(Default)]
-pub struct Names(BTreeMap<(&'static str, String), String>);
+pub struct Names {
+    names: BTreeMap<(&'static str, String), String>,
+    /// How many things of a kind have a name.
+    count: BTreeMap<(&'static str, String), usize>,
+    /// Bytes that paths of fields took so far.
+    paths: Cell<usize>,
+}
 
 impl Names {
     /// Collects the names of a document; those that are known already stay.
@@ -277,14 +451,18 @@ impl Names {
             ("occurrence", "occurrences"),
         ] {
             for entry in document.list(list) {
-                if let Some(id) = id_of(entry) {
-                    let name = || text(entry, "name").to_owned();
-                    self.0.entry((kind, id)).or_insert_with(name);
+                let Some(id) = id_of(entry) else { continue };
+                let name = short(text(entry, "name"));
+                if let Entry::Vacant(place) = self.names.entry((kind, id)) {
+                    *self.count.entry((kind, name.clone())).or_default() += 1;
+                    place.insert(name);
                 }
             }
         }
     }
 
+    /// The name of what a key refers to, with its number if another has the
+    /// same name.
     fn get(&self, key: &str, value: &Value) -> Option<String> {
         let kind = match key {
             "sketch" | "path_sketch" | "feature" => "feature",
@@ -293,7 +471,24 @@ impl Names {
             _ => return None,
         };
         let id = value.as_u64()?.to_string();
-        self.0.get(&(kind, id)).cloned()
+        let name = self.names.get(&(kind, id.clone()))?.clone();
+        let alone = !name.is_empty() && self.count.get(&(kind, name.clone())) == Some(&1);
+        Some(if alone {
+            name
+        } else {
+            format!("{name} (#{id})")
+        })
+    }
+
+    /// Whether there is room for `n` more fields below a path.
+    fn room(&self, path: &str, n: usize) -> bool {
+        let size = n.saturating_mul(path.len() + MAX_NAME);
+        let paths = self.paths.get().saturating_add(size);
+        let fits = path.len() <= MAX_PATH && paths <= MAX_PATHS;
+        if fits {
+            self.paths.set(paths);
+        }
+        fits
     }
 }
 
@@ -321,7 +516,13 @@ fn digest(value: &Value) -> Field {
 
 /// Adds a value as one field, or as one for each thing in it.
 fn flatten(path: &str, key: &str, value: &Value, class: Class, names: &Names, out: &mut Fields) {
-    let mut put = |field| drop(out.insert(path.to_owned(), (class, field)));
+    let mut put = |field| {
+        let mut path = path.to_owned();
+        while out.contains_key(&path) {
+            path.push('\'');
+        }
+        out.insert(path, (class, field));
+    };
     if let Some(name) = names.get(key, value) {
         return put(Field::Text(name));
     }
@@ -335,9 +536,16 @@ fn flatten(path: &str, key: &str, value: &Value, class: Class, names: &Names, ou
         Value::String(s) if s.len() > MAX_TEXT => put(digest(value)),
         Value::String(s) => put(Field::Text(s.clone())),
         Value::Object(map) if map.is_empty() => put(Field::Text("{}".into())),
+        Value::Object(map) if !names.room(path, map.len()) => put(digest(value)),
         Value::Object(map) => {
             for (key, value) in map {
-                flatten(&format!("{path}.{key}"), key, value, class, names, out);
+                let name = short(key);
+                // `a.b` can be one key or two.
+                let name = match name.contains(['.', '[']) {
+                    true => format!("\"{name}\""),
+                    false => name,
+                };
+                flatten(&format!("{path}.{name}"), key, value, class, names, out);
             }
         }
         Value::Array(list) => {
@@ -348,7 +556,7 @@ fn flatten(path: &str, key: &str, value: &Value, class: Class, names: &Names, ou
                     _ => digest(value),
                 });
             }
-            if let Some(entries) = by_id(list) {
+            if let Some(entries) = by_id(list).filter(|_| names.room(path, list.len())) {
                 // Their order can matter, and no entry shows it.
                 let order: Vec<Value> = list
                     .iter()
@@ -357,7 +565,14 @@ fn flatten(path: &str, key: &str, value: &Value, class: Class, names: &Names, ou
                     .collect();
                 flatten(path, key, &Value::Array(order), class, names, out);
                 for (id, entry) in entries {
-                    flatten(&format!("{path}[{id}]"), key, entry, class, names, out);
+                    flatten(
+                        &format!("{path}[{}]", short(&id)),
+                        key,
+                        entry,
+                        class,
+                        names,
+                        out,
+                    );
                 }
                 return;
             }
@@ -422,20 +637,20 @@ fn features_in(value: &Value, out: &mut BTreeSet<String>) {
 /// What a constraint joins: `tangent l1 c2`. It refers to points and curves by
 /// their place in the list, which shifts when others are deleted.
 fn describe(constraint: &Map<String, Value>, points: &[Value], curves: &[Value]) -> String {
-    let mut words = vec![text(constraint, "type").replace('_', " ")];
+    let mut words = vec![short(text(constraint, "type")).replace('_', " ")];
     for (key, value) in constraint {
         let list = match key.as_str() {
             "p" | "q" | "center" => points,
             "a" | "b" | "c" | "l" => curves,
             "output" | "pattern" => {
-                words.push(value.as_str().unwrap_or_default().to_owned());
+                words.push(short(value.as_str().unwrap_or_default()));
                 continue;
             }
             _ => continue,
         };
         let at = value.as_u64().and_then(|n| usize::try_from(n).ok());
         if let Some(Value::Object(entry)) = at.and_then(|n| list.get(n)) {
-            words.push(text(entry, "id").to_owned());
+            words.push(short(text(entry, "id")));
         }
     }
     words.join(" ")
@@ -450,17 +665,22 @@ fn sketch(value: &Map<String, Value>, names: &Names, out: &mut Fields) {
     };
     let mut curves = Vec::new();
     for curve in list("curves").iter().filter_map(Value::as_object) {
-        let mut name = format!("{} {}", text(curve, "type"), text(curve, "id"));
+        let mut name = format!(
+            "{} {}",
+            short(text(curve, "type")),
+            short(text(curve, "id"))
+        );
         if curve.get("construction") == Some(&Value::Bool(true)) {
             name += " (construction)";
         }
         curves.push(name);
     }
     let mut constraints: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for constraint in list("constraints").iter().filter_map(Value::as_object) {
         let mut name = describe(constraint, list("points"), list("curves"));
-        if constraints.contains(&name) {
-            name += &format!(" ({})", text(constraint, "id"));
+        if !seen.insert(name.clone()) {
+            name += &format!(" ({})", short(text(constraint, "id")));
         }
         // With a parameter, that is where the value comes from. A driven
         // dimension only measures.
@@ -561,7 +781,7 @@ fn feature(feature: &Map<String, Value>, names: &Names) -> Object {
             ("features", Value::Array(list)) => {
                 let name = |v: &Value| {
                     let name = names.get("feature", v);
-                    name.unwrap_or_else(|| v.as_str().map_or(v.to_string(), str::to_owned))
+                    name.unwrap_or_else(|| v.as_str().map_or(v.to_string(), short))
                 };
                 let list = Field::List(list.iter().map(name).collect());
                 let field = (Class::Functional, list);
@@ -649,6 +869,7 @@ const DRAWING: &str = "technical drawing";
 
 /// Everything in a design. `file` is what the design itself is called.
 pub fn objects(document: &Document, file: &str, names: &Names) -> Vec<Object> {
+    names.paths.set(0);
     let mut out = Vec::new();
     let mut design = object("design".into(), "design", file, Class::Functional);
     out.extend(document.list("params").map(|p| param(p, names)));

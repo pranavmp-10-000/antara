@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::time::Duration;
 
-use antara_core::repo::{Change, Snapshot, changes};
+use antara_core::repo::{Change, Snapshot};
 use antara_core::{Hash, Repo, Result, is_under};
 use similar::TextDiff;
 
@@ -26,7 +26,7 @@ pub fn diff(
     files: &[String],
     out: &mut String,
 ) -> Result<()> {
-    for (path, change) in changes(&old.files, &new.files) {
+    for (path, change) in repo.changes(old, new) {
         if !selected(&path, files) {
             continue;
         }

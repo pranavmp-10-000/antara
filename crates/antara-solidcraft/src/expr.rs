@@ -3,14 +3,11 @@
 //! Only to show what a change amounts to. Whatever this does not know for
 //! certain has no value, and then only the expression is shown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 const MAX_DEPTH: usize = 32;
 const MAX_LEN: usize = 4096;
-/// Evaluations for all parameters of a design together. Parameters that each
-/// use the one before twice would take for ever.
-const MAX_STEPS: usize = 200_000;
 
 /// A number with its powers of length, angle and mass. Lengths are in
 /// millimetres, angles in radians and masses in grams.
@@ -49,61 +46,94 @@ pub struct Param {
     pub unit: String,
 }
 
-/// Evaluates all parameters, each in its own unit. Those without a certain
-/// value are missing.
-pub fn evaluate(params: &BTreeMap<String, Param>) -> BTreeMap<String, f64> {
-    let mut all = All {
-        params,
-        done: BTreeMap::new(),
-        steps: 0,
-    };
-    let value = |name: &String| {
-        let value = all.param(name, 0)?;
-        let unit = unit(&params[name].unit).map_or(1.0, |u| u.n);
-        Some((name.clone(), value.n / unit))
-    };
-    params.keys().filter_map(value).collect()
+/// The parameters of a design, evaluated.
+#[derive(Debug, Default)]
+pub struct Values {
+    /// Every parameter, those that others use first.
+    pub order: Vec<String>,
+    /// The parameters that each one names in its expression.
+    pub uses: BTreeMap<String, BTreeSet<String>>,
+    /// The value of each in its own unit. Those without a certain value are
+    /// missing.
+    pub known: BTreeMap<String, f64>,
 }
 
-struct All<'a> {
-    params: &'a BTreeMap<String, Param>,
-    done: BTreeMap<&'a str, Option<Value>>,
-    steps: usize,
+/// Words in a text that could be names of parameters.
+pub fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
 }
 
-impl<'a> All<'a> {
-    fn param(&mut self, name: &str, depth: usize) -> Option<Value> {
-        let (name, param) = self.params.get_key_value(name)?;
-        if let Some(done) = self.done.get(name.as_str()) {
-            return *done;
+/// Evaluates all parameters of a design whose lengths are in `units`.
+pub fn evaluate(params: &BTreeMap<String, Param>, units: &str) -> Values {
+    let uses = |param: &Param| -> BTreeSet<String> {
+        let names = words(&param.expr).filter(|w| params.contains_key(*w));
+        names.map(str::to_owned).collect()
+    };
+    let uses: BTreeMap<String, BTreeSet<String>> = params
+        .iter()
+        .map(|(name, param)| (name.clone(), uses(param)))
+        .collect();
+
+    // Depth first, without recursion: a chain can be as long as the design.
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    for name in params.keys() {
+        if !seen.insert(name) {
+            continue;
         }
-        // Also what a parameter that uses itself finds.
-        self.done.insert(name, None);
-        let value = self.eval(param, depth + 1);
-        self.done.insert(name, value);
-        value
+        let mut way = vec![(name, uses[name].iter())];
+        while let Some((name, rest)) = way.last_mut() {
+            match rest.next() {
+                Some(next) if seen.insert(next) => way.push((next, uses[next].iter())),
+                Some(_) => {}
+                None => {
+                    order.push((*name).clone());
+                    way.pop();
+                }
+            }
+        }
     }
+    let length = unit(units).filter(|u| u.powers == [1, 0, 0]);
+    let length = length.map_or(1.0, |u| u.n);
+    let mut done: BTreeMap<&str, Value> = BTreeMap::new();
+    for name in &order {
+        // What uses itself finds no value for that.
+        if let Some(value) = eval(&params[name], length, &done) {
+            done.insert(name, value);
+        }
+    }
+    let own = |name: &str| unit(&params[name].unit).map_or(1.0, |u| u.n);
+    let known = done
+        .iter()
+        .map(|(name, v)| ((*name).to_owned(), v.n / own(name)));
+    Values {
+        known: known.collect(),
+        uses,
+        order,
+    }
+}
 
-    fn eval(&mut self, param: &'a Param, depth: usize) -> Option<Value> {
-        let own = match param.unit.as_str() {
-            "" => Value {
-                n: 1.0,
-                powers: NUMBER,
-            },
-            name => unit(name)?,
-        };
-        let mut parser = Parser {
-            tokens: tokens(&param.expr)?,
-            at: 0,
-            all: self,
-            own,
-            depth,
-        };
-        let value = parser.sum()?;
-        let done = parser.at == parser.tokens.len();
-        let value = parser.fit(value, own.powers);
-        (done && value.powers == own.powers && value.n.is_finite()).then_some(value)
-    }
+fn eval(param: &Param, length: f64, done: &BTreeMap<&str, Value>) -> Option<Value> {
+    let own = match param.unit.as_str() {
+        "" => Value {
+            n: 1.0,
+            powers: NUMBER,
+        },
+        name => unit(name)?,
+    };
+    let mut parser = Parser {
+        tokens: tokens(&param.expr)?,
+        at: 0,
+        done,
+        own,
+        length,
+        depth: 0,
+    };
+    let value = parser.sum()?;
+    let done = parser.at == parser.tokens.len();
+    let value = parser.fit(value, own.powers);
+    (done && value.powers == own.powers && value.n.is_finite()).then_some(value)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,16 +175,18 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
     Some(out)
 }
 
-struct Parser<'p, 'a> {
+struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
-    all: &'p mut All<'a>,
+    done: &'a BTreeMap<&'a str, Value>,
     /// Unit of the parameter, for numbers without one.
     own: Value,
+    /// Millimetres in the unit of the design.
+    length: f64,
     depth: usize,
 }
 
-impl Parser<'_, '_> {
+impl Parser<'_> {
     fn sign(&mut self, signs: &str) -> Option<char> {
         match self.tokens.get(self.at) {
             Some(Token::Sign(c)) if signs.contains(*c) => {
@@ -173,7 +205,7 @@ impl Parser<'_, '_> {
         let scale = match powers {
             _ if powers == self.own.powers => self.own.n,
             ANGLE => PI / 180.0,
-            [1, 0, 0] => 1.0,
+            [1, 0, 0] => self.length,
             _ => f64::NAN,
         };
         Value {
@@ -200,6 +232,10 @@ impl Parser<'_, '_> {
         let mut a = self.factor()?;
         while let Some(sign) = self.sign("*/") {
             let b = self.factor()?;
+            // Rounding decides whether SolidCraft takes this for zero.
+            if sign == '/' && b.n.abs() < 1e-9 {
+                return None;
+            }
             let way = if sign == '*' { 1 } else { -1 };
             let mut powers = a.powers;
             for (p, q) in powers.iter_mut().zip(b.powers) {
@@ -212,9 +248,8 @@ impl Parser<'_, '_> {
     }
 
     fn factor(&mut self) -> Option<Value> {
-        self.all.steps += 1;
         self.depth += 1;
-        if self.depth > MAX_DEPTH || self.all.steps > MAX_STEPS {
+        if self.depth > MAX_DEPTH {
             return None;
         }
         let value = match self.sign("+-") {
@@ -264,13 +299,13 @@ impl Parser<'_, '_> {
                 self.at += 1;
                 let x = self.sum()?;
                 self.sign(")")?;
-                call(&name, x)?
+                call(&name, self.fit(x, NUMBER), &self.fit(x, ANGLE))?
             }
             Token::Name(name) if name == "pi" || name == "PI" => Value {
                 n: PI,
                 powers: NUMBER,
             },
-            Token::Name(name) if unit(&name).is_none() => self.all.param(&name, self.depth)?,
+            Token::Name(name) if unit(&name).is_none() => *self.done.get(name.as_str())?,
             _ => return None,
         };
         // Powers, and products without a sign such as `2 width` or
@@ -282,12 +317,8 @@ impl Parser<'_, '_> {
     }
 }
 
-fn call(name: &str, x: Value) -> Option<Value> {
-    let angle = match x.powers {
-        ANGLE => Some(x.n),
-        NUMBER => Some(x.n * PI / 180.0),
-        _ => None,
-    };
+fn call(name: &str, x: Value, angle: &Value) -> Option<Value> {
+    let angle = (angle.powers == ANGLE).then_some(angle.n);
     let number = |n| {
         let powers = NUMBER;
         Some(Value { n, powers })
@@ -314,7 +345,7 @@ mod tests {
             let (expr, unit) = (expr.to_string(), unit.to_string());
             (name.to_string(), Param { expr, unit })
         };
-        evaluate(&list.iter().map(param).collect())
+        evaluate(&list.iter().map(param).collect(), "in").known
     }
 
     #[test]
@@ -322,6 +353,10 @@ mod tests {
         let all = eval(&[
             ("wall", "2.5 mm", "mm"),
             ("d1", "2 * wall + 5", "mm"),
+            // As SolidCraft reads them: in the unit of an angle parameter, and
+            // in that of the design beside a length.
+            ("r", "sin(30) * 1 rad", "rad"),
+            ("c", "(10 in + 5) / 1 in", ""),
             ("w", "1 in - wall", "in"),
             ("n", "10 mm / wall", ""),
             ("a", "-(90 deg) / 2 + 5", "deg"),
@@ -329,6 +364,8 @@ mod tests {
         ]);
         let near = |name: &str, n: f64| assert!((all[name] - n).abs() < 1e-9, "{name} {all:?}");
         near("d1", 10.0);
+        near("r", 30f64.sin());
+        near("c", 15.0);
         near("w", 1.0 - 2.5 / 25.4);
         near("n", 4.0);
         near("a", -40.0);
@@ -341,6 +378,7 @@ mod tests {
             ("loop1", "loop2", "mm"),
             ("loop2", "loop1 + 1", "mm"),
             ("zero", "1 mm / 0", "mm"),
+            ("almost", "1 mm / (0.1 + 0.2 - 0.3)", "mm"),
             ("mix", "1 mm + 1 deg", "mm"),
             ("half", "1/2 in", "in"),
             ("sq", "2^3", ""),
@@ -355,13 +393,24 @@ mod tests {
     }
 
     #[test]
-    fn long_chains_end() {
+    fn the_length_of_a_chain_does_not_matter() {
         let mut params = BTreeMap::new();
-        for n in 0..5000 {
-            let expr = format!("p{} + p{}", n + 1, n + 1);
-            let unit = String::new();
-            params.insert(format!("p{n}"), Param { expr, unit });
+        for n in 0..20_000 {
+            // In both directions of the names.
+            for (name, next) in [("a", n + 1), ("z", 20_000 - n - 1)] {
+                let own = if name == "a" { n } else { 20_000 - n };
+                let last = n == 19_999;
+                let expr = if last {
+                    "3".into()
+                } else {
+                    format!("{name}{next} + 0")
+                };
+                let unit = String::new();
+                params.insert(format!("{name}{own}"), Param { expr, unit });
+            }
         }
-        evaluate(&params);
+        let values = evaluate(&params, "mm");
+        assert_eq!(values.known.len(), 40_000);
+        assert!(values.known.values().all(|v| *v == 3.0));
     }
 }

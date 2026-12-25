@@ -7,6 +7,8 @@ use antara_core::change::{Class, Field, Kind, Record};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
+use antara_solidcraft::UNKNOWN;
+
 use crate::geometry::SAME;
 use crate::text::line;
 
@@ -104,7 +106,7 @@ pub fn value(field: &Field, units: bool) -> String {
         Field::Point(x, y) => format!("({}, {}){}", mm(*x), mm(*y), unit(" mm")),
         Field::Angle(n) => format!("{}{}", decimal(*n, 3), unit("°")),
         Field::Area(n) => format!("{}{}", decimal(*n, 6), unit(" mm²")),
-        Field::Volume(n) => format!("{}{}", decimal(*n, 3), unit(" mm³")),
+        Field::Volume(n) => format!("{}{}", decimal(*n, 6), unit(" mm³")),
         Field::List(items) => line(&items.join(" ")),
         Field::Digest(_) => "…".into(),
     }
@@ -119,7 +121,7 @@ pub fn json_field(field: &Field) -> Value {
         Field::Point(x, y) => json!({ "x_mm": *x as f64 / 1e6, "y_mm": *y as f64 / 1e6 }),
         Field::Angle(n) => json!({ "deg": *n as f64 / 1e3 }),
         Field::Area(n) => json!({ "mm2": *n as f64 / 1e6 }),
-        Field::Volume(n) => json!({ "mm3": *n as f64 / 1e3 }),
+        Field::Volume(n) => json!({ "mm3": *n as f64 / 1e6 }),
         Field::List(items) => json!(items),
         Field::Digest(s) => json!({ "digest": s }),
     }
@@ -216,8 +218,11 @@ pub fn sentence(r: &Record) -> String {
             )
         }
         (Kind::Derived, "pins") => pins(r),
-        (Kind::Derived, "geometry") => "geometry follows the parameters".into(),
-        (_, SAME) => "evaluates to the same geometry".into(),
+        (Kind::Derived, "geometry") => "geometry changed, as did parameters it uses".into(),
+        (Kind::Derived, UNKNOWN) => {
+            format!("may have changed: it uses {}", new.unwrap_or_default())
+        }
+        (_, SAME) => "no difference measured in volume, area, size, faces or centre of mass".into(),
         (_, "formatting") => "saved again without a design change".into(),
         (_, "unexplained") => "changed in a way Antara cannot explain; see --raw".into(),
         (_, "id") => "has a new ID".into(),
@@ -233,8 +238,11 @@ pub fn sentence(r: &Record) -> String {
                 format!("{field} changed")
             }
             (Some(Field::List(a)), Some(Field::List(b))) => format!("{field} {}", items(a, b)),
+            (Some(Field::Area(a)), Some(Field::Area(b))) if r.object_kind == "body" => {
+                format!("{field} {}", change(*a, *b, "mm²"))
+            }
             (Some(Field::Volume(a)), Some(Field::Volume(b))) => {
-                format!("{field} {}", change(*a, *b, 3, "mm³"))
+                format!("{field} {}", change(*a, *b, "mm³"))
             }
             _ => {
                 let none = || "(none)".to_owned();
@@ -253,11 +261,15 @@ pub fn sentence(r: &Record) -> String {
     }
 }
 
-/// Two amounts and by how much they differ.
-fn change(old: i64, new: i64, digits: usize, unit: &str) -> String {
+/// Two amounts in millionths and by how much they differ. Shows three
+/// decimals if that is enough to see it.
+fn change(old: i64, new: i64, unit: &str) -> String {
     let by = new.saturating_sub(old);
     let sign = if by > 0 { "+" } else { "" };
-    let show = |n| decimal(n, digits);
+    let show = |n: i64| match by.unsigned_abs() {
+        0..10_000 => decimal(n, 6),
+        _ => decimal((n as f64 / 1e3).round() as i64, 3),
+    };
     format!("{} → {} {unit} ({sign}{})", show(old), show(new), show(by))
 }
 
@@ -577,6 +589,32 @@ mod tests {
             ["1.27", "-0.5", "0", "0.000001", "100"]
         );
         assert_eq!(decimal(90_000, 3), "90");
+    }
+
+    #[test]
+    fn json_and_text_agree_on_units() {
+        let cases = [
+            (Field::Length(1_500_000), json!({ "mm": 1.5 }), "1.5 mm"),
+            (Field::Angle(90_500), json!({ "deg": 90.5 }), "90.5°"),
+            (Field::Area(2_250_000), json!({ "mm2": 2.25 }), "2.25 mm²"),
+            (
+                Field::Volume(3_000_001),
+                json!({ "mm3": 3.000001 }),
+                "3.000001 mm³",
+            ),
+        ];
+        for (field, json, text) in cases {
+            assert_eq!(json_field(&field), json);
+            assert_eq!(value(&field, true), text);
+        }
+        assert_eq!(
+            change(1_000_000_000, 1_500_000_000, "mm³"),
+            "1000 → 1500 mm³ (+500)"
+        );
+        assert_eq!(
+            change(1_000_000, 1_000_001, "mm³"),
+            "1 → 1.000001 mm³ (+0.000001)"
+        );
     }
 
     #[test]

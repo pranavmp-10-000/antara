@@ -1,6 +1,7 @@
 //! `antara`: version control for hardware design files.
 
 mod commands;
+mod raw;
 mod text;
 
 use std::io::{ErrorKind, Write};
@@ -33,7 +34,7 @@ enum Command {
         /// Files or directories
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Add named files even if they are ignored
+        /// Add named files even if they are ignored, and replace damaged stored copies
         #[arg(short, long)]
         force: bool,
     },
@@ -64,6 +65,25 @@ enum Command {
         /// Commit to show
         #[arg(default_value = "HEAD")]
         rev: String,
+    },
+    /// Show what changed in tracked files
+    ///
+    /// Without revisions, compares HEAD with the working copy. With one,
+    /// compares that revision with the working copy.
+    Diff {
+        /// Old revision
+        old: Option<String>,
+        /// New revision
+        new: Option<String>,
+        /// Compare lines of text, and sizes of binary files
+        #[arg(long, required = true)]
+        raw: bool,
+        /// Compare with the staged files instead of the working copy
+        #[arg(long, conflicts_with = "new")]
+        staged: bool,
+        /// Only this file or directory
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
     },
     /// List, create or delete branches
     Branch {
@@ -101,6 +121,12 @@ enum Command {
         /// Reset the staged version instead of the file
         #[arg(long)]
         staged: bool,
+    },
+    /// Pack the stored objects to save space
+    Gc {
+        /// Also delete objects that no branch, HEAD or staged file needs
+        #[arg(long)]
+        prune: bool,
     },
     /// Verify every stored object and reference
     Fsck,

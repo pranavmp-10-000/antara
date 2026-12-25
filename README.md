@@ -25,6 +25,8 @@ antara switch -c experiment
 antara status
 ```
 
+Large files are split into chunks, so a small edit to a big STEP file costs kilobytes. `antara gc` packs the store ([benchmarks](docs/benchmarks.md)); `antara diff --raw` compares lines and bytes.
+
 KiCad backups, caches and lock files are ignored by default. Add your own patterns to `.antaraignore`, in `.gitignore` syntax.
 
 ## Documentation
@@ -32,6 +34,7 @@ KiCad backups, caches and lock files are ignored by default. Add your own patter
 - [Roadmap](docs/ROADMAP.md): phases, test steps and exit gates
 - [Design](docs/design.md): formats, storage, commands, agent interface
 - [Diff and merge](docs/diff-and-merge.md): object model, change records, conflict detection
+- [Benchmarks](docs/benchmarks.md): store size against Git and Git LFS
 - [Contributing](CONTRIBUTING.md)
 
 ## License

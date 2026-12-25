@@ -13,8 +13,11 @@ publish = false
 antara-core = { path = "crates/antara-core" }
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
+fastcdc = "4"
 ignore = "0.4"
+similar = "3"
 tempfile = "3"
+zstd = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

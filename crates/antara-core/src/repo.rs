@@ -1,22 +1,24 @@
 //! A repository: history, staged state and working copy together.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::index::{is_under, under};
+use crate::index::{Clock, Stat, is_under, under};
 use crate::object::{Commit, Kind, Mode, Tree, TreeEntry};
 use crate::refs::{Head, Refs, check_name};
-use crate::store::{Store, hash_file};
+use crate::store::{Batch, Gc, Store, content_hash, hash_file};
 use crate::worktree::Worktree;
 use crate::{Error, Hash, Index, IndexEntry, REPO_DIR, Result, fsutil};
 
 /// Branch that a new repository starts on.
 pub const DEFAULT_BRANCH: &str = "main";
 
-/// Layout version of the repository directory.
-const FORMAT: &str = "1";
+/// Layout version of the repository directory. 1 had neither packs nor
+/// compression; it is still read, and the first change makes it 2.
+const FORMAT: &str = "2";
+const OLD_FORMAT: &str = "1";
 
 /// Limits that stop a hostile tree object from exhausting memory.
 const MAX_ENTRIES: usize = 5_000_000;
@@ -26,6 +28,17 @@ const MAX_TREE_DEPTH: usize = 256;
 
 /// Every file of a snapshot, keyed by path from the root.
 pub type Files = BTreeMap<String, IndexEntry>;
+
+/// One state of the design files, to compare with another.
+pub struct Snapshot {
+    /// Every file.
+    pub files: Files,
+    /// Whether content comes from the working copy instead of the store.
+    working: bool,
+}
+
+/// An object that must be kept, and what needs it.
+type Root = (Hash, Kind, String);
 
 /// How a file differs between two states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +97,7 @@ impl Repo {
             Repo::open(root)?;
             return Ok(false);
         }
-        for sub in ["objects", "refs/heads", "tmp"] {
+        for sub in ["objects", "packs", "refs/heads", "tmp"] {
             let sub = dir.join(sub);
             fs::create_dir_all(&sub).map_err(Error::io(&sub))?;
         }
@@ -107,7 +120,7 @@ impl Repo {
     fn open(root: &Path) -> Result<Repo> {
         let dir = root.join(REPO_DIR);
         let format = fs::read_to_string(dir.join("format")).map_err(Error::io(&dir))?;
-        if format.trim_end() != FORMAT {
+        if ![FORMAT, OLD_FORMAT].contains(&format.trim_end()) {
             let format = format.trim_end();
             return Err(Error::Invalid(format!(
                 "repository format {format:?}; update Antara"
@@ -128,11 +141,16 @@ impl Repo {
     }
 
     fn lock(&self) -> Result<Lock> {
-        let path = self.dir.join("lock");
-        let file = File::options().create(true).append(true).open(&path);
-        let file = file.map_err(Error::io(&path))?;
         let start = Instant::now();
-        while file.try_lock().is_err() {
+        loop {
+            if let Some(lock) = self.try_lock()? {
+                let path = self.dir.join("format");
+                if fsutil::read_optional(&path)?.as_deref() == Some(OLD_FORMAT.as_bytes()) {
+                    // An older Antara must not take what follows for damage.
+                    fsutil::write_atomic(&self.dir.join("tmp"), &path, FORMAT.as_bytes())?;
+                }
+                return Ok(lock);
+            }
             if start.elapsed() > Duration::from_secs(10) {
                 return Err(Error::Refused(
                     "another antara command is running here".into(),
@@ -140,12 +158,23 @@ impl Repo {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn try_lock(&self) -> Result<Option<Lock>> {
+        let path = self.dir.join("lock");
+        let file = File::options().create(true).append(true).open(&path);
+        let file = file.map_err(Error::io(&path))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(Error::io(&path)(e)),
+        }
         // Whatever is in `tmp` now was left by a process that died.
         let tmp = self.dir.join("tmp");
         for entry in fs::read_dir(&tmp).map_err(Error::io(&tmp))?.flatten() {
             let _ = fs::remove_file(entry.path());
         }
-        Ok(Lock(file))
+        Ok(Some(Lock(file)))
     }
 
     /// Reads the index.
@@ -321,7 +350,7 @@ impl Repo {
 
     /// Stores the directory made of `files`, whose paths all start with the
     /// same `skip` bytes.
-    fn write_tree(&self, files: &[(&str, &IndexEntry)], skip: usize) -> Result<Hash> {
+    fn write_tree(batch: &mut Batch, files: &[(&str, &IndexEntry)], skip: usize) -> Result<Hash> {
         let mut tree = Tree::default();
         let mut rest = files;
         while let Some((path, entry)) = rest.first() {
@@ -332,7 +361,12 @@ impl Repo {
                     let inside = skip + dir.len() + 1;
                     let same = |p: &str| p.get(skip..inside) == path.get(skip..inside);
                     let n = rest.iter().take_while(|(p, _)| same(p)).count();
-                    (dir, Mode::Dir, self.write_tree(&rest[..n], inside)?, n)
+                    (
+                        dir,
+                        Mode::Dir,
+                        Self::write_tree(batch, &rest[..n], inside)?,
+                        n,
+                    )
                 }
             };
             tree.entries.push(TreeEntry {
@@ -344,24 +378,43 @@ impl Repo {
         }
         // Paths sort `a-b` before `a/b`, names sort `a` before `a-b`.
         tree.entries.sort_by(|a, b| a.name.cmp(&b.name));
-        self.store.put(Kind::Tree, &tree.encode())
+        batch.put(Kind::Tree, &tree.encode())
     }
 
-    /// Hash and mode of a file in the working copy; `None` if there is none.
-    fn hash_working(&self, path: &str) -> Result<Option<IndexEntry>> {
-        let read = self.worktree.read(path)?;
-        Ok(read.map(|(mode, content)| IndexEntry {
-            mode,
-            hash: hash_file(&content),
-        }))
+    /// Mode, hash and stat of a file in the working copy; `None` if there is
+    /// none. Reads the file only if its stat is not the recorded one.
+    fn working(&self, path: &str, index: &Index) -> Result<Option<(IndexEntry, Stat)>> {
+        // Taken before the content, so that a later edit shows.
+        let Some((mode, stat)) = self.worktree.stat(path)? else {
+            return Ok(None);
+        };
+        let known = index.entries.get(path);
+        if let Some(known) = known.filter(|e| e.mode == mode)
+            && index.stats.get(path) == Some(&stat)
+        {
+            return Ok(Some((known.clone(), stat)));
+        }
+        let Some((mode, content)) = self.worktree.read(path)? else {
+            return Ok(None);
+        };
+        // The same content can have another blob if the chunking ever changes.
+        let sum = content_hash(&content);
+        let same = |e: &&IndexEntry| self.store.blob(&e.hash).is_ok_and(|b| b.content == sum);
+        let hash = known
+            .filter(same)
+            .map_or_else(|| hash_file(&content), |e| e.hash);
+        Ok(Some((IndexEntry { mode, hash }, stat)))
     }
 
     /// Stages additions, edits and deletions at or below each path. Ignored
     /// files are skipped unless they are tracked, or `force` is set and they
-    /// are named directly.
+    /// are named directly. `force` also stores unchanged files again if their
+    /// stored copy is damaged.
     pub fn add(&self, paths: &[String], force: bool) -> Result<()> {
         let _lock = self.lock()?;
         let mut index = self.index()?;
+        let clock = Clock::read(&self.dir.join("tmp"));
+        let mut batch = self.store.batch();
         for path in paths {
             if let Some(other) = self.worktree.nested_repo(path) {
                 return Err(Error::Refused(format!(
@@ -387,41 +440,74 @@ impl Repo {
                 if path.split('/').count() > MAX_TREE_DEPTH {
                     return Err(too_deep(Path::new(&path)));
                 }
-                match self.worktree.read(&path)? {
-                    None => {
-                        index.entries.remove(&path);
-                    }
-                    Some((mode, content)) => {
-                        let hash = self.store.put_file(&content)?;
-                        index.insert(&path, IndexEntry { mode, hash });
+                let Some((mode, stat)) = self.worktree.stat(&path)? else {
+                    index.remove(&path);
+                    continue;
+                };
+                let staged = index.entries.get(&path).filter(|e| e.mode == mode);
+                let stored = |e: &IndexEntry| match force {
+                    true => self.store.read_file(&e.hash).is_ok(),
+                    false => self.store.has_file(&e.hash),
+                };
+                // Adding a file again also repairs a store that lost it.
+                if index.stats.get(&path) == Some(&stat) && staged.is_some_and(stored) {
+                    continue;
+                }
+                if let Some((mode, content)) = self.worktree.read(&path)? {
+                    let hash = batch.put_file(&content)?;
+                    index.insert(&path, IndexEntry { mode, hash });
+                    if clock.settled(&stat) {
+                        index.stats.insert(path, stat);
                     }
                 }
             }
         }
+        batch.finish()?;
         self.save_index(&index)
     }
 
     /// Compares `HEAD`, the index and the working copy.
     pub fn status(&self) -> Result<Status> {
         let head = self.commit_files(self.head_commit()?.as_ref())?;
-        let index = self.index()?;
+        let mut index = self.index()?;
+        let clock = Clock::read(&self.dir.join("tmp"));
         let mut status = Status {
             staged: changes(&head, &index.entries),
             ..Status::default()
         };
+        let mut learned = Vec::new();
         for (path, entry) in &index.entries {
-            match self.hash_working(path)? {
+            match self.working(path, &index)? {
                 None => status.unstaged.push((path.clone(), Change::Deleted)),
-                Some(now) if now != *entry => {
+                Some((now, _)) if now != *entry => {
                     status.unstaged.push((path.clone(), Change::Modified));
+                }
+                Some((_, stat)) if index.stats.get(path) != Some(&stat) && clock.settled(&stat) => {
+                    learned.push((path.clone(), stat));
                 }
                 Some(_) => {}
             }
+        }
+        if !learned.is_empty() {
+            let before = index.clone();
+            index.stats.extend(learned);
+            self.remember(&before, &index);
         }
         self.worktree.scan("", false, &mut status.untracked)?;
         status.untracked.retain(|p| !index.entries.contains_key(p));
         status.untracked.sort();
         Ok(status)
+    }
+
+    /// Saves the stats of files that turned out to be unchanged, so that the
+    /// next command need not read them. Does nothing if that would wait for,
+    /// or undo, another command; it is only an optimization.
+    fn remember(&self, before: &Index, index: &Index) {
+        if let Ok(Some(_lock)) = self.try_lock()
+            && self.index().is_ok_and(|now| now == *before)
+        {
+            let _ = self.save_index(index);
+        }
     }
 
     /// Records the staged state as a new commit on the current branch.
@@ -436,18 +522,24 @@ impl Repo {
         let index = self.index()?;
         let files: Vec<(&str, &IndexEntry)> =
             index.entries.iter().map(|(p, e)| (p.as_str(), e)).collect();
+        let parent = self.head_commit()?;
         // A commit must never point at content that is not there.
-        if let Some((path, _)) = files.iter().find(|(_, e)| !self.store.has(&e.hash)) {
+        let committed = self.commit_files(parent.as_ref())?;
+        let mut new = files
+            .iter()
+            .filter(|(path, e)| committed.get(*path) != Some(*e));
+        if let Some((path, _)) = new.find(|(_, e)| !self.store.has_file(&e.hash)) {
             return Err(Error::Corrupt(format!(
-                "staged content of {path} is missing"
+                "staged content of {path} is missing; add it again"
             )));
         }
-        let parent = self.head_commit()?;
         let before = parent
             .map(|p| self.store.commit(&p))
             .transpose()?
             .map(|c| c.tree);
-        let tree = self.write_tree(&files, 0)?;
+        let mut batch = self.store.batch();
+        let tree = Self::write_tree(&mut batch, &files, 0)?;
+        batch.finish()?;
         if before == Some(tree) || (before.is_none() && files.is_empty()) {
             return Err(Error::Refused(
                 "nothing to commit (use `antara add`)".into(),
@@ -620,7 +712,7 @@ impl Repo {
             if old == new || staged == new {
                 continue;
             }
-            let now = self.hash_working(path)?;
+            let now = self.working(path, &index)?.map(|(e, _)| e);
             let safe = now.is_none() || now.as_ref() == staged || now.as_ref() == new;
             if staged != old || !safe {
                 lost.insert(path.clone());
@@ -661,7 +753,7 @@ impl Repo {
         }
         for path in &removed {
             self.worktree.remove(path)?;
-            index.entries.remove(*path);
+            index.remove(path);
         }
         for file in &prepared {
             self.worktree.place(file)?;
@@ -696,9 +788,10 @@ impl Repo {
     /// with their version in `source`. Returns how many files were written.
     pub fn restore(&self, paths: &[String], source: Option<&Hash>) -> Result<usize> {
         let _lock = self.lock()?;
+        let index = self.index()?;
         let files = match source {
             Some(commit) => self.commit_files(Some(commit))?,
-            None => self.index()?.entries,
+            None => index.entries.clone(),
         };
         let mut wanted = BTreeMap::new();
         for path in paths {
@@ -714,7 +807,10 @@ impl Repo {
             if let Some(other) = self.obstacle(path, &HashSet::new())? {
                 return Err(Error::Refused(format!("{other} is in the way of {path}")));
             }
-            if self.hash_working(path)?.as_ref() != Some(*entry) {
+            if self
+                .working(path, &index)?
+                .is_none_or(|(now, _)| now != **entry)
+            {
                 let content = self.store.read_file(&entry.hash)?;
                 prepared.push(self.worktree.prepare(path, entry.mode, &content)?);
             }
@@ -736,7 +832,7 @@ impl Repo {
             let mut found = false;
             let staged: Vec<String> = under(&index.entries, path).map(|e| e.0.clone()).collect();
             for path in &staged {
-                index.entries.remove(path);
+                index.remove(path);
                 found = true;
             }
             for (path, entry) in under(&files, path) {
@@ -753,51 +849,27 @@ impl Repo {
     /// Verifies every object and everything that branches, `HEAD` and the
     /// index lead to.
     pub fn fsck(&self) -> Result<Fsck> {
-        let mut report = Fsck::default();
-        let mut problems = Vec::new();
-
         // Read the roots before the objects: a commit made meanwhile then
         // adds objects this check does not need.
-        let mut todo: Vec<(Hash, Kind, String)> = Vec::new();
-        for name in self.refs.names()? {
-            match self.refs.branch(&name) {
-                Ok(Some(hash)) => todo.push((hash, Kind::Commit, format!("branch {name}"))),
-                Ok(None) => {}
-                Err(e) => problems.push(e.to_string()),
-            }
-        }
-        match self.refs.head() {
-            Ok(Head::Detached(hash)) => todo.push((hash, Kind::Commit, "HEAD".into())),
-            Ok(Head::Branch(_)) => {}
-            Err(e) => problems.push(e.to_string()),
-        }
-        match self.index() {
-            Ok(index) => todo.extend(
-                index
-                    .entries
-                    .iter()
-                    .map(|(p, e)| (e.hash, Kind::Blob, format!("staged {p}"))),
-            ),
-            Err(e) => problems.push(e.to_string()),
-        }
-
+        let (mut todo, mut problems) = self.roots()?;
+        problems.extend(self.store.check_packs()?);
+        let mut report = Fsck::default();
         let mut good = HashSet::new();
         for hash in self.store.list()? {
+            problems.extend(self.store.damage(&hash)?.iter().map(Error::to_string));
             match self.verify(&hash) {
                 Ok(()) => {
                     good.insert(hash);
                 }
-                Err(e) => problems.push(e.to_string()),
+                Err(e) => {
+                    let e = e.to_string();
+                    if !problems.contains(&e) {
+                        problems.push(e);
+                    }
+                }
             }
         }
-        if let Ok(Head::Branch(name)) = self.refs.head()
-            && self.refs.branch(&name).is_ok_and(|b| b.is_none())
-            && self.has_history(&good)?
-        {
-            problems.push(format!(
-                "HEAD: branch {name} does not exist, but there are commits"
-            ));
-        }
+        problems.extend(self.lost_branch(good.iter())?);
         report.problems = problems;
         report.objects = good.len();
 
@@ -825,16 +897,125 @@ impl Repo {
         Ok(report)
     }
 
-    /// Whether anything was committed. A lone commit without a parent does not
-    /// count: the first commit may have been interrupted.
-    fn has_history(&self, objects: &HashSet<Hash>) -> Result<bool> {
-        if !self.refs.names()?.is_empty() {
-            return Ok(true);
+    /// Says so if `HEAD` names a branch that must have existed. A lone commit
+    /// without a parent proves nothing: the first commit may have been
+    /// interrupted.
+    fn lost_branch<'a>(&self, objects: impl Iterator<Item = &'a Hash>) -> Result<Option<String>> {
+        let Ok(Head::Branch(name)) = self.refs.head() else {
+            return Ok(None);
+        };
+        if !self.refs.branch(&name).is_ok_and(|b| b.is_none()) {
+            return Ok(None);
         }
-        let mut commits = objects
-            .iter()
-            .filter(|h| self.store.kind(h) == Some(Kind::Commit));
-        Ok(commits.any(|h| self.store.commit(h).is_ok_and(|c| !c.parents.is_empty())))
+        let mut commits = objects.filter(|h| self.store.kind(h) == Some(Kind::Commit));
+        let lost = !self.refs.names()?.is_empty()
+            || commits.any(|h| self.store.commit(h).is_ok_and(|c| !c.parents.is_empty()));
+        Ok(lost.then(|| format!("HEAD: branch {name} does not exist, but there are commits")))
+    }
+
+    /// Everything that branches, `HEAD` and the index point at, and what is
+    /// wrong with those that cannot be read.
+    fn roots(&self) -> Result<(Vec<Root>, Vec<String>)> {
+        let (mut roots, mut problems) = (Vec::new(), Vec::new());
+        for name in self.refs.names()? {
+            match self.refs.branch(&name) {
+                Ok(Some(hash)) => roots.push((hash, Kind::Commit, format!("branch {name}"))),
+                Ok(None) => {}
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+        match self.refs.head() {
+            Ok(Head::Detached(hash)) => roots.push((hash, Kind::Commit, "HEAD".into())),
+            Ok(Head::Branch(_)) => {}
+            Err(e) => problems.push(e.to_string()),
+        }
+        match self.index() {
+            Ok(index) => roots.extend(
+                index
+                    .entries
+                    .iter()
+                    .map(|(p, e)| (e.hash, Kind::Blob, format!("staged {p}"))),
+            ),
+            Err(e) => problems.push(e.to_string()),
+        }
+        Ok((roots, problems))
+    }
+
+    /// Packs all objects. With `prune`, deletes those that no branch, `HEAD`
+    /// or index entry leads to.
+    pub fn gc(&self, prune: bool) -> Result<Gc> {
+        let _lock = self.lock()?;
+        if !prune {
+            return self.store.gc(|_| true);
+        }
+        let (roots, mut problems) = self.roots()?;
+        // Without its branch or the index, what they lead to looks unneeded.
+        let mut objects = self.store.list()?.into_iter();
+        if objects.any(|h| self.store.kind(&h) == Some(Kind::Commit)) {
+            if self.head_commit().is_ok_and(|c| c.is_none()) {
+                problems.push("the current branch has no commits, but there are some".into());
+            }
+            if !self.dir.join("index").exists() {
+                problems.push("the index is missing".into());
+            }
+        }
+        if let Some(problem) = problems.first() {
+            return Err(Error::Refused(format!("not deleting anything: {problem}")));
+        }
+        let mut todo: Vec<(Hash, Kind)> = roots.into_iter().map(|(h, k, _)| (h, k)).collect();
+        let mut reached = HashSet::new();
+        while let Some((hash, kind)) = todo.pop() {
+            if reached.insert(hash) {
+                if !self.store.has(&hash) {
+                    let lost = format!("not deleting anything: {kind:?} {hash} is missing");
+                    return Err(Error::Refused(lost));
+                }
+                todo.extend(self.links(&hash, kind)?);
+            }
+        }
+        self.store.gc(|hash| reached.contains(hash))
+    }
+
+    /// The files of a commit; no commit has no files.
+    pub fn snapshot_commit(&self, commit: Option<&Hash>) -> Result<Snapshot> {
+        Ok(Snapshot {
+            files: self.commit_files(commit)?,
+            working: false,
+        })
+    }
+
+    /// The staged files.
+    pub fn snapshot_index(&self) -> Result<Snapshot> {
+        Ok(Snapshot {
+            files: self.index()?.entries,
+            working: false,
+        })
+    }
+
+    /// The tracked files as they are in the working copy.
+    pub fn snapshot_working(&self) -> Result<Snapshot> {
+        let index = self.index()?;
+        let mut files = Files::new();
+        for path in index.entries.keys() {
+            if let Some((entry, _)) = self.working(path, &index)? {
+                files.insert(path.clone(), entry);
+            }
+        }
+        Ok(Snapshot {
+            files,
+            working: true,
+        })
+    }
+
+    /// Reads a file of a snapshot; `None` if it is not there.
+    pub fn read(&self, snapshot: &Snapshot, path: &str) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = snapshot.files.get(path) else {
+            return Ok(None);
+        };
+        if snapshot.working {
+            return Ok(self.worktree.read(path)?.map(|(_, content)| content));
+        }
+        self.store.read_file(&entry.hash).map(Some)
     }
 
     /// Objects that an object points at.

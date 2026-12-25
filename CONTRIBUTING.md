@@ -19,7 +19,7 @@ scripts/test.sh          # lint, test and deny
 scripts/test.sh test     # only the tests
 ```
 
-The first run builds the image. Build caches stay in the `antara-test-cache-<uid>` Docker volume, and the source is mounted read-only.
+The first run builds the image. Each checkout keeps its build cache in its own `antara-test-cache-…` Docker volume, and the source is mounted read-only.
 
 ## Branches and pull requests
 

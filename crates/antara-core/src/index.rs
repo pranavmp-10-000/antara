@@ -27,9 +27,38 @@ pub(crate) struct Stat {
     pub inode: i64,
 }
 
-/// Time stamps can be this coarse (FAT has 2 s). A file changed this shortly
-/// before its stat was recorded could change again without a trace.
+/// Time stamps can be this coarse (FAT has 2 s).
 const GRANULARITY: i64 = 2_000_000_000;
+
+/// What the clock of the file system said when a command began, before it
+/// looked at any file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clock(Option<i64>);
+
+impl Clock {
+    /// Asks the file system, because its clock is the one that counts.
+    /// Without an answer, no stat is ever trusted.
+    pub fn read(tmp: &Path) -> Clock {
+        let Ok((probe, _)) = fsutil::temp_file(tmp) else {
+            return Clock(None);
+        };
+        let now = std::fs::symlink_metadata(&probe).map(|m| Stat::of(&m).mtime);
+        let _ = std::fs::remove_file(&probe);
+        Clock(now.ok())
+    }
+
+    /// Whether a file with this stat cannot change any more without its stat
+    /// changing too. One that was written just before could, within the same
+    /// tick. So could any file on systems that do not tell when a file last
+    /// changed, because its modification time can be set at will.
+    pub fn settled(self, stat: &Stat) -> bool {
+        let last = stat.mtime.max(stat.ctime);
+        stat.ctime != 0
+            && self
+                .0
+                .is_some_and(|now| last < now.saturating_sub(GRANULARITY))
+    }
+}
 
 /// The staged state of every tracked file, keyed by path from the root.
 ///
@@ -92,23 +121,13 @@ impl Index {
 
     /// Writes the index atomically.
     pub fn save(&self, tmp: &Path, path: &Path) -> Result<()> {
-        // Ask the file system for the time: its clock is the one that counts.
-        let (probe, _) = fsutil::temp_file(tmp)?;
-        let now = std::fs::symlink_metadata(&probe).map(|m| Stat::of(&m).mtime);
-        std::fs::remove_file(&probe).map_err(Error::io(&probe))?;
-        let limit = now.map_err(Error::io(&probe))?.saturating_sub(GRANULARITY);
-
         let entry = |(path, e): (&String, &IndexEntry)| {
             let mut item = vec![
                 path.as_str().into(),
                 Value::Int(e.mode as i64),
                 Value::from(e.hash),
             ];
-            if let Some(s) = self
-                .stats
-                .get(path)
-                .filter(|s| s.mtime.max(s.ctime) < limit)
-            {
+            if let Some(s) = self.stats.get(path) {
                 item.extend([s.size, s.mtime, s.ctime, s.inode].map(Value::Int));
             }
             Value::Array(item)
@@ -118,7 +137,7 @@ impl Index {
         fsutil::write_atomic(tmp, path, &Value::Map(map).encode())
     }
 
-    /// Adds a file, replacing entries that cannot exist beside it: a file at
+    /// Adds a file and forgets its stat, replacing entries that cannot exist beside it: a file at
     /// one of its parent directories, or files below it.
     pub fn insert(&mut self, path: &str, entry: IndexEntry) {
         for (i, _) in path.match_indices('/') {
@@ -129,6 +148,7 @@ impl Index {
             self.remove(&p);
         }
         self.entries.insert(path.to_owned(), entry);
+        self.stats.remove(path);
     }
 
     /// Removes a file.

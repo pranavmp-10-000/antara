@@ -32,7 +32,12 @@ pub fn diff(
         }
         let before = repo.read(old, &path)?.unwrap_or_default();
         let after = repo.read(new, &path)?.unwrap_or_default();
+        let mode = |side: &Snapshot| side.files.get(&path).map(|f| f.mode);
+        let modes = change == Change::Modified && mode(old) != mode(new);
         let path = line(&path);
+        if modes && before != after {
+            let _ = writeln!(out, "{path}: mode changed");
+        }
         if before == after {
             let what = match change {
                 Change::Added => "added, empty",

@@ -90,6 +90,26 @@ impl Pack {
             .filter_map(|e| Hash::from_slice(&e[..32]))
     }
 
+    /// Size in bytes.
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether every record has one of these encodings.
+    pub fn all_encoded(&self, encodings: &[u8]) -> Result<bool> {
+        let mut file = File::open(&self.path).map_err(Error::io(&self.path))?;
+        for entry in self.entries() {
+            let mut head = [0; 2];
+            file.seek(SeekFrom::Start(u64_at(entry, 32)))
+                .and_then(|_| file.read_exact(&mut head))
+                .map_err(Error::io(&self.path))?;
+            if !encodings.contains(&head[1]) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Reads an object without verifying it; `None` if it is not here, or if
     /// `gc` has replaced the pack.
     pub fn read(&self, hash: &Hash) -> Result<Option<Stored>> {

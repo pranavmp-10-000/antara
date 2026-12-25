@@ -5,7 +5,7 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::index::{Stat, is_under, under};
+use crate::index::{Clock, Stat, is_under, under};
 use crate::object::{Commit, Kind, Mode, Tree, TreeEntry};
 use crate::refs::{Head, Refs, check_name};
 use crate::store::{Batch, Gc, Store, content_hash, hash_file};
@@ -15,8 +15,10 @@ use crate::{Error, Hash, Index, IndexEntry, REPO_DIR, Result, fsutil};
 /// Branch that a new repository starts on.
 pub const DEFAULT_BRANCH: &str = "main";
 
-/// Layout version of the repository directory.
-const FORMAT: &str = "1";
+/// Layout version of the repository directory. 1 had neither packs nor
+/// compression; it is still read, and the first change makes it 2.
+const FORMAT: &str = "2";
+const OLD_FORMAT: &str = "1";
 
 /// Limits that stop a hostile tree object from exhausting memory.
 const MAX_ENTRIES: usize = 5_000_000;
@@ -118,7 +120,7 @@ impl Repo {
     fn open(root: &Path) -> Result<Repo> {
         let dir = root.join(REPO_DIR);
         let format = fs::read_to_string(dir.join("format")).map_err(Error::io(&dir))?;
-        if format.trim_end() != FORMAT {
+        if ![FORMAT, OLD_FORMAT].contains(&format.trim_end()) {
             let format = format.trim_end();
             return Err(Error::Invalid(format!(
                 "repository format {format:?}; update Antara"
@@ -142,6 +144,11 @@ impl Repo {
         let start = Instant::now();
         loop {
             if let Some(lock) = self.try_lock()? {
+                let path = self.dir.join("format");
+                if fsutil::read_optional(&path)?.as_deref() == Some(OLD_FORMAT.as_bytes()) {
+                    // An older Antara must not take what follows for damage.
+                    fsutil::write_atomic(&self.dir.join("tmp"), &path, FORMAT.as_bytes())?;
+                }
                 return Ok(lock);
             }
             if start.elapsed() > Duration::from_secs(10) {
@@ -401,10 +408,12 @@ impl Repo {
 
     /// Stages additions, edits and deletions at or below each path. Ignored
     /// files are skipped unless they are tracked, or `force` is set and they
-    /// are named directly.
+    /// are named directly. `force` also stores unchanged files again if their
+    /// stored copy is damaged.
     pub fn add(&self, paths: &[String], force: bool) -> Result<()> {
         let _lock = self.lock()?;
         let mut index = self.index()?;
+        let clock = Clock::read(&self.dir.join("tmp"));
         let mut batch = self.store.batch();
         for path in paths {
             if let Some(other) = self.worktree.nested_repo(path) {
@@ -436,9 +445,7 @@ impl Repo {
                     continue;
                 };
                 let staged = index.entries.get(&path).filter(|e| e.mode == mode);
-                // Reading the stored copy takes as long as storing it, so
-                // only look for damage in files that were asked for by name.
-                let stored = |e: &IndexEntry| match paths.contains(&path) {
+                let stored = |e: &IndexEntry| match force {
                     true => self.store.read_file(&e.hash).is_ok(),
                     false => self.store.has_file(&e.hash),
                 };
@@ -449,7 +456,9 @@ impl Repo {
                 if let Some((mode, content)) = self.worktree.read(&path)? {
                     let hash = batch.put_file(&content)?;
                     index.insert(&path, IndexEntry { mode, hash });
-                    index.stats.insert(path, stat);
+                    if clock.settled(&stat) {
+                        index.stats.insert(path, stat);
+                    }
                 }
             }
         }
@@ -461,6 +470,7 @@ impl Repo {
     pub fn status(&self) -> Result<Status> {
         let head = self.commit_files(self.head_commit()?.as_ref())?;
         let mut index = self.index()?;
+        let clock = Clock::read(&self.dir.join("tmp"));
         let mut status = Status {
             staged: changes(&head, &index.entries),
             ..Status::default()
@@ -472,7 +482,7 @@ impl Repo {
                 Some((now, _)) if now != *entry => {
                     status.unstaged.push((path.clone(), Change::Modified));
                 }
-                Some((_, stat)) if index.stats.get(path) != Some(&stat) => {
+                Some((_, stat)) if index.stats.get(path) != Some(&stat) && clock.settled(&stat) => {
                     learned.push((path.clone(), stat));
                 }
                 Some(_) => {}
@@ -512,13 +522,17 @@ impl Repo {
         let index = self.index()?;
         let files: Vec<(&str, &IndexEntry)> =
             index.entries.iter().map(|(p, e)| (p.as_str(), e)).collect();
+        let parent = self.head_commit()?;
         // A commit must never point at content that is not there.
-        if let Some((path, _)) = files.iter().find(|(_, e)| !self.store.has(&e.hash)) {
+        let committed = self.commit_files(parent.as_ref())?;
+        let mut new = files
+            .iter()
+            .filter(|(path, e)| committed.get(*path) != Some(*e));
+        if let Some((path, _)) = new.find(|(_, e)| !self.store.has_file(&e.hash)) {
             return Err(Error::Corrupt(format!(
-                "staged content of {path} is missing"
+                "staged content of {path} is missing; add it again"
             )));
         }
-        let parent = self.head_commit()?;
         let before = parent
             .map(|p| self.store.commit(&p))
             .transpose()?
@@ -935,8 +949,16 @@ impl Repo {
             return self.store.gc(|_| true);
         }
         let (roots, mut problems) = self.roots()?;
-        // Without its branch, all of the history would look unneeded.
-        problems.extend(self.lost_branch(self.store.list()?.iter())?);
+        // Without its branch or the index, what they lead to looks unneeded.
+        let mut objects = self.store.list()?.into_iter();
+        if objects.any(|h| self.store.kind(&h) == Some(Kind::Commit)) {
+            if self.head_commit().is_ok_and(|c| c.is_none()) {
+                problems.push("the current branch has no commits, but there are some".into());
+            }
+            if !self.dir.join("index").exists() {
+                problems.push("the index is missing".into());
+            }
+        }
         if let Some(problem) = problems.first() {
             return Err(Error::Refused(format!("not deleting anything: {problem}")));
         }

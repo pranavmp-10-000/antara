@@ -332,7 +332,7 @@ fn prune_keeps_everything_if_the_branch_is_lost() {
 }
 
 #[test]
-fn adding_by_name_repairs_a_damaged_pack() {
+fn adding_with_force_repairs_a_damaged_pack() {
     let s = Sandbox::new();
     s.write("a", noise(1, 5_000_000));
     age(&s.path("a"));
@@ -342,10 +342,100 @@ fn adding_by_name_repairs_a_damaged_pack() {
     let mut bytes = std::fs::read(&pack).unwrap();
     bytes[2_000_000] ^= 1;
     std::fs::write(&pack, bytes).unwrap();
-    s.ok(&["add", "a"]);
+    s.ok(&["add", "--force", "a"]);
     std::fs::remove_file(s.path("a")).unwrap();
     s.ok(&["restore", "a"]);
     assert_eq!(s.read("a"), noise(1, 5_000_000));
     s.ok(&["gc"]);
     s.ok(&["fsck"]);
+}
+
+/// Neither a repository with one commit nor staged work may be pruned away.
+#[test]
+fn prune_needs_the_branch_and_the_index() {
+    let s = Sandbox::new();
+    s.write("a", "1");
+    s.commit("first");
+    s.write("a", "2");
+    s.ok(&["add", "a"]);
+    for lost in [".antara/refs/heads/main", ".antara/index"] {
+        let saved = std::fs::read(s.path(lost)).unwrap();
+        std::fs::remove_file(s.path(lost)).unwrap();
+        assert!(
+            s.fails(&["gc", "--prune"])
+                .contains("not deleting anything"),
+            "{lost}"
+        );
+        std::fs::write(s.path(lost), saved).unwrap();
+    }
+    s.ok(&["gc", "--prune"]);
+    assert!(s.ok(&["fsck"]).contains(" 0 unreachable"));
+}
+
+#[test]
+fn commit_refuses_files_with_missing_chunks() {
+    let s = Sandbox::new();
+    s.write("a", "content");
+    s.ok(&["add", "a"]);
+    let chunk = antara_core::object::Kind::Chunk
+        .hash(b"content")
+        .to_string();
+    std::fs::remove_file(s.path(&format!(".antara/objects/{}/{}", &chunk[..2], &chunk[2..])))
+        .unwrap();
+    assert!(
+        s.fails(&["commit", "-m", "x"])
+            .contains("a is missing; add it again")
+    );
+    s.ok(&["add", "a"]);
+    s.ok(&["commit", "-m", "x"]);
+}
+
+#[test]
+fn the_first_change_upgrades_an_old_repository() {
+    let s = Sandbox::new();
+    s.write(".antara/format", "1");
+    s.ok(&["status"]);
+    s.write("a", "1");
+    s.commit("first");
+    assert_eq!(s.read(".antara/format"), b"2");
+    s.write(".antara/format", "3");
+    assert!(s.fails(&["status"]).contains("update Antara"));
+}
+
+#[test]
+fn gc_leaves_large_finished_packs_alone() {
+    let s = Sandbox::new();
+    s.write("big", noise(1, 40_000_000));
+    s.commit("first");
+    s.ok(&["gc"]);
+    let first = packs(&s, "pack").remove(0);
+    s.write("small", "x");
+    s.commit("second");
+    s.ok(&["gc"]);
+    assert!(first.exists() && packs(&s, "pack").len() == 2);
+    // Something in it is no longer needed.
+    s.ok(&["fsck"]);
+    s.ok(&["switch", "-c", "empty"]);
+    s.write("big", "y");
+    s.commit("third");
+    std::fs::remove_file(s.path(".antara/refs/heads/main")).unwrap();
+    s.ok(&["gc", "--prune"]);
+    assert!(first.exists(), "the history still needs it");
+    s.ok(&["fsck"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_diff_shows_a_new_mode_beside_new_content() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    s.write("a", "1\n");
+    s.commit("first");
+    s.write("a", "2\n");
+    std::fs::set_permissions(s.path("a"), PermissionsExt::from_mode(0o755)).unwrap();
+    let diff = s.ok(&["diff", "--raw"]);
+    assert!(
+        diff.starts_with("a: mode changed\n--- a/a\n") && diff.contains("+2"),
+        "{diff}"
+    );
 }

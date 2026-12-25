@@ -25,6 +25,8 @@ const RAW_BEST: u8 = 3;
 const LEVEL: i32 = 3;
 /// Level for `gc`: small. Reading is as fast as at any other level.
 const BEST_LEVEL: i32 = 19;
+/// `gc` does not touch a finished pack of at least this size.
+const SETTLED: u64 = 32 * 1024 * 1024;
 /// Objects that `gc` holds in memory at a time; each is at most about 1 MB.
 const GC_BATCH: usize = 128;
 
@@ -146,11 +148,14 @@ impl Store {
     /// Type of an object, without verifying its content; `None` if it is
     /// missing or damaged beyond recognition.
     pub fn kind(&self, hash: &Hash) -> Option<Kind> {
-        let copies = self.copies(&self.packs().ok()?, hash);
-        copies
-            .into_iter()
-            .flatten()
-            .find_map(|object| Kind::from_byte(object.kind))
+        let kind = |packs: Packs| {
+            let copies = self.copies(&packs, hash).into_iter().flatten();
+            copies
+                .into_iter()
+                .find_map(|object| Kind::from_byte(object.kind))
+        };
+        // Like `find`, look again before saying that it is missing.
+        kind(self.packs().ok()?).or_else(|| kind(self.reload().ok()?))
     }
 
     /// Finds and verifies an object; any undamaged copy will do. `gc` moves
@@ -333,18 +338,46 @@ impl Store {
             before: self.disk_size()?,
             ..Gc::default()
         };
+        let loose: HashSet<Hash> = self.list_loose()?.into_iter().collect();
         // An unreadable pack may still hold something worth rescuing.
-        for path in self.pack_files("pack")? {
-            Pack::open(&path)?;
+        let paths = self.pack_files("pack")?;
+        let packs = paths
+            .iter()
+            .map(|p| Pack::open(p))
+            .collect::<Result<Vec<_>>>()?;
+        // Large packs that are as good as they can be stay as they are.
+        let mut settled = HashSet::new();
+        let mut stay: HashSet<PathBuf> = HashSet::new();
+        for (n, pack) in packs.iter().enumerate() {
+            let elsewhere = |hash: &Hash| {
+                loose.contains(hash) || packs.iter().enumerate().any(|(m, p)| m != n && p.has(hash))
+            };
+            if pack.size() < SETTLED
+                || pack.scanned
+                || !pack.hashes().all(|h| keep(&h) && !settled.contains(&h))
+                || !pack.all_encoded(&[ZSTD_BEST, RAW_BEST])?
+            {
+                continue;
+            }
+            // Before another copy goes, this one must be good.
+            let good = |h: &Hash| {
+                let copy = pack.read(h).ok().flatten();
+                copy.is_some_and(|c| decode(h, &c).is_ok())
+            };
+            if pack.hashes().filter(elsewhere).all(|h| good(&h)) {
+                settled.extend(pack.hashes());
+                stay.extend([pack.path.clone(), pack.path.with_extension("idx")]);
+            }
         }
-        let old = [self.pack_files("pack")?, self.pack_files("idx")?].concat();
-        let loose = self.list_loose()?;
+        let mut old = [paths, self.pack_files("idx")?].concat();
+        old.retain(|path| !stay.contains(path));
         let mut writer = PackWriter::new(&self.packs, &self.tmp);
         let mut kept = self.list()?;
         let all = kept.len();
         kept.retain(|hash| keep(hash));
         gc.kept = kept.len();
         gc.removed = all - kept.len();
+        kept.retain(|hash| !settled.contains(hash));
         for batch in kept.chunks(GC_BATCH) {
             for (hash, object) in batch.iter().zip(self.repack(batch)?) {
                 writer.put(hash, &object)?;

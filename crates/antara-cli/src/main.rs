@@ -34,7 +34,7 @@ enum Command {
         /// Files or directories
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Add named files even if they are ignored
+        /// Add named files even if they are ignored, and replace damaged stored copies
         #[arg(short, long)]
         force: bool,
     },

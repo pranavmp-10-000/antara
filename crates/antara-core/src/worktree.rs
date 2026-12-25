@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use crate::index::Stat;
 use crate::object::Mode;
 use crate::{Error, REPO_DIR, Result, fsutil};
 
@@ -112,26 +113,30 @@ impl Worktree {
         dirs.find(|dir| self.full(dir).join(REPO_DIR).is_dir())
     }
 
+    /// Mode and stat of a file or link; `None` for anything else.
+    pub fn stat(&self, path: &str) -> Result<Option<(Mode, Stat)>> {
+        let meta = self.metadata(path)?;
+        let mode = |m: &Metadata| match m {
+            m if m.is_symlink() => Some(Mode::Symlink),
+            m if m.is_file() => Some(file_mode(m)),
+            _ => None,
+        };
+        Ok(meta.and_then(|m| Some((mode(&m)?, Stat::of(&m)))))
+    }
+
     /// Mode and content of a file or link; `None` for anything else.
     pub fn read(&self, path: &str) -> Result<Option<(Mode, Vec<u8>)>> {
-        let Some(meta) = self.metadata(path)? else {
+        let Some((mode, _)) = self.stat(path)? else {
             return Ok(None);
         };
         let full = self.full(path);
-        if meta.is_symlink() {
-            let target = fs::read_link(&full).map_err(Error::io(&full))?;
-            let target = target.into_os_string().into_string();
-            let target = target
-                .map_err(|_| Error::Invalid(format!("{path}: link target is not valid UTF-8")))?;
-            return Ok(Some((Mode::Symlink, target.into_bytes())));
+        if mode != Mode::Symlink {
+            return Ok(Some((mode, fs::read(&full).map_err(Error::io(&full))?)));
         }
-        if !meta.is_file() {
-            return Ok(None);
-        }
-        Ok(Some((
-            file_mode(&meta),
-            fs::read(&full).map_err(Error::io(&full))?,
-        )))
+        let target = fs::read_link(&full).map_err(Error::io(&full))?;
+        let target = target.into_os_string().into_string();
+        let bad = |_| Error::Invalid(format!("{path}: link target is not valid UTF-8"));
+        Ok(Some((mode, target.map_err(bad)?.into_bytes())))
     }
 
     /// Files at `path` or below it that are not ignored, in no fixed order.

@@ -1,12 +1,19 @@
 //! Text helpers for terminal output.
 
 /// Replaces control characters, so that file names and messages cannot send
-/// escape sequences to the terminal. Line breaks and tabs stay.
+/// escape sequences to the terminal. Tabs and line breaks stay, CRLF included.
 pub fn clean(s: &str) -> String {
-    let bad = |c: char| c.is_control() && c != '\n' && c != '\t';
-    s.chars()
-        .map(|c| if bad(c) { '\u{fffd}' } else { c })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let keep = matches!(c, '\n' | '\t') || (c == '\r' && chars.peek() == Some(&'\n'));
+        out.push(if c.is_control() && !keep {
+            '\u{fffd}'
+        } else {
+            c
+        });
+    }
+    out
 }
 
 /// Like [`clean`], for text that must stay on one line.
@@ -36,6 +43,25 @@ pub fn time(seconds: i64) -> String {
     )
 }
 
+/// Formats a number of bytes with three digits or so.
+pub fn size(bytes: u64) -> String {
+    let mut n = bytes as f64;
+    let mut units = ["B", "KB", "MB", "GB"].into_iter();
+    let mut unit = "TB";
+    for u in units.by_ref() {
+        if n < 1000.0 {
+            unit = u;
+            break;
+        }
+        n /= 1000.0;
+    }
+    if unit == "B" || n >= 100.0 {
+        format!("{n:.0} {unit}")
+    } else {
+        format!("{n:.1} {unit}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,8 +77,18 @@ mod tests {
     }
 
     #[test]
+    fn formats_sizes() {
+        let all = [0, 999, 1000, 65_536, 123_456_789, 5_000_000_000].map(size);
+        assert_eq!(
+            all,
+            ["0 B", "999 B", "1.0 KB", "65.5 KB", "123 MB", "5.0 GB"]
+        );
+    }
+
+    #[test]
     fn removes_escape_sequences() {
         assert_eq!(clean("a\x1b[31m\nb"), "a\u{fffd}[31m\nb");
         assert_eq!(line("a\nb"), "a\u{fffd}b");
+        assert_eq!(clean("a\r\nb\rc"), "a\r\nb\u{fffd}c");
     }
 }

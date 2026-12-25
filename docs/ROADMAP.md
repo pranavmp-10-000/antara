@@ -6,8 +6,8 @@ Antara is built in ten phases after the skeleton. Each one ends with something y
 | --- | --- | --- | --- |
 | 0. Skeleton | Building binary, CI, branch rules | Rust | Done |
 | 1. Local history | Commit, branch and restore any file | Rust | Built |
-| 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | Next |
-| 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | |
+| 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | Built |
+| 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | Next |
 | 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | |
 | 5. SolidCraft diff | Parameter and feature diff | SolidCraft | |
 | 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | |
@@ -49,7 +49,7 @@ antara fsck
 
 **Try it:** commit a large STEP file, change a few bytes in the middle, commit again, and compare the size of `.antara/` before and after. Then run the benchmark on your own project.
 
-**Gate:** on three open hardware repositories, checkout is byte-exact and Antara's store is smaller than Git with LFS. Plain packed Git is reported too (see [Changes from the design](#changes-from-the-design)).
+**Gate:** on three open hardware repositories, checkout is byte-exact and Antara's store is smaller than Git with LFS. Plain packed Git is reported too (see [Changes from the design](#changes-from-the-design)). Results are in [benchmarks.md](benchmarks.md).
 
 ## Phase 3: Schematic diff
 
@@ -131,6 +131,8 @@ Checks made on 2026-12-25 changed some details of the [design](design.md):
 - **KiCad 8 or newer.** ERC and DRC from the command line need it. Ubuntu 24.04 packages version 7, so use the KiCad PPA.
 - **Exact `.sc` rebuild is uncertain.** It depends on reproducing the compression SolidCraft used, which can change between its releases. Saved caches inside the archive also have to be stored, because checkout must be byte-exact. Phase 5 measures both costs.
 - **Blob records.** A blob stores the BLAKE3 of the whole file beside its chunk list, so that content can be compared even if chunking changes later. It does not store a detected format: the same bytes under two names must be one blob, so the format comes from the path when it is needed.
+- **`gc` keeps unreachable objects** unless it is told to `--prune`, because there is no other way back to a deleted branch yet.
+- **KiCad chunks do not snap to items.** The design wants chunk boundaries at top-level S-expression items. Plain content-defined cuts met the phase 2 gate, so the store stays free of format knowledge.
 - **SolidCraft backups.** Saving leaves a `.bak` file, so it joins the default ignores.
 
 ## Open decisions

@@ -9,10 +9,13 @@ use std::time::SystemTime;
 use antara_core::object::Commit;
 use antara_core::refs::Head;
 use antara_core::repo::Change;
-use antara_core::{Error, Hash, Repo, Result};
+use antara_core::{Error, Hash, Repo, Result, is_under};
 
-use crate::text::{clean, line, time};
+use crate::text::{clean, line, size, time};
 use crate::{Cli, Command};
+
+/// Number of packs above which `commit` recommends `gc`.
+const MANY_PACKS: usize = 100;
 
 /// Runs a command and returns what to print and the exit code.
 pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
@@ -49,6 +52,9 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
             let title = title(&commit);
             let s = if files == 1 { "" } else { "s" };
             out = format!("[{at} {}] {title}\n{files} file{s} changed\n", hash.short());
+            if repo.store.pack_count()? > MANY_PACKS {
+                out.push_str("Tip: run `antara gc` to save space and time\n");
+            }
         }
         Command::Log {
             path,
@@ -118,6 +124,38 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
             } else {
                 repo.restore(&paths(&p)?, source.as_ref())?;
             }
+        }
+        Command::Diff {
+            old,
+            new,
+            raw: _,
+            staged,
+            files,
+        } => {
+            let files = paths(&files)?;
+            let old = match old {
+                Some(rev) => Some(repo.resolve(&rev)?),
+                None => repo.head_commit()?,
+            };
+            let old = repo.snapshot_commit(old.as_ref())?;
+            let new = match new {
+                Some(rev) => repo.snapshot_commit(Some(&repo.resolve(&rev)?))?,
+                None if staged => repo.snapshot_index()?,
+                None => repo.snapshot_working()?,
+            };
+            for file in &files {
+                let mut all = old.files.keys().chain(new.files.keys());
+                if !all.any(|p| is_under(p, file)) {
+                    return Err(Error::NotFound(format!("no tracked file matches {file:?}")));
+                }
+            }
+            crate::raw::diff(&repo, &old, &new, &files, &mut out)?;
+        }
+        Command::Gc { prune } => {
+            let gc = repo.gc(prune)?;
+            let (kept, removed) = (gc.kept, gc.removed);
+            let (before, after) = (size(gc.before), size(gc.after));
+            out = format!("{kept} objects kept, {removed} deleted, {before} to {after}\n");
         }
         Command::Fsck => {
             let report = repo.fsck()?;

@@ -320,7 +320,9 @@ fn killing_a_command_leaves_a_valid_repository() {
             .unwrap();
         std::thread::sleep(Duration::from_micros(round * 250));
         child.kill().unwrap();
-        interrupted += u32::from(!child.wait().unwrap().success());
+        let code = child.wait().unwrap().code();
+        assert!(matches!(code, None | Some(0 | 1)), "{code:?}");
+        interrupted += u32::from(code.is_none());
         s.ok(&["fsck"]);
         s.ok(&["status"]);
     }

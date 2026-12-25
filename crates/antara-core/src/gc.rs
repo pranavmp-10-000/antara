@@ -857,7 +857,7 @@ mod tests {
         }
         assert!(!s.store.has_file(&blob));
         assert_eq!(
-            crate::store::chunks(a).count(),
+            crate::store::chunks(a).len(),
             1,
             "one chunk, so that the next line fits"
         );

@@ -318,7 +318,8 @@ fn designs(
     new: &Snapshot,
     files: &[String],
 ) -> Result<BTreeSet<String>> {
-    let changed: BTreeSet<String> = antara_core::repo::changes(&old.files, &new.files)
+    let changed: BTreeSet<String> = repo
+        .changes(old, new)
         .into_iter()
         .map(|(path, _)| path)
         .filter(|p| files.is_empty() || files.iter().any(|f| is_under(p, f)))

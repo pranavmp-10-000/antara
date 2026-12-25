@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::time::Duration;
 
-use antara_core::repo::{Change, Snapshot, changes};
+use antara_core::repo::{Change, Snapshot};
 use antara_core::{Hash, Repo, Result, is_under};
 use similar::TextDiff;
 
@@ -26,7 +26,7 @@ pub fn diff(
     files: &[String],
     out: &mut String,
 ) -> Result<()> {
-    for (path, change) in changes(&old.files, &new.files) {
+    for (path, change) in repo.changes(old, new) {
         if !selected(&path, files) {
             continue;
         }
@@ -77,22 +77,23 @@ fn binary(old: &[u8], new: &[u8], change: Change) -> String {
         Change::Modified => {}
     }
     let had: BTreeSet<Hash> = pieces(old).into_keys().collect();
-    let kept: usize = pieces(new)
+    let stored = pieces(new);
+    let kept: usize = stored
         .iter()
         .filter(|(h, _)| had.contains(h))
         .map(|(_, n)| n)
         .sum();
     let (from, to) = (size(old.len() as u64), size(new.len() as u64));
-    let share = 100 * kept / new.len().max(1);
+    // Not of the file: the members of an archive count unpacked.
+    let share = 100 * kept / stored.values().sum::<usize>().max(1);
     format!("binary, {from} to {to}, {share}% of the new content unchanged")
 }
 
 /// Bytes covered by each distinct chunk of a file.
 fn pieces(content: &[u8]) -> BTreeMap<Hash, usize> {
     let mut out = BTreeMap::new();
-    for piece in antara_core::store::chunks(content) {
-        *out.entry(antara_core::store::content_hash(piece))
-            .or_default() += piece.len();
+    for (hash, len) in antara_core::store::chunks(content) {
+        *out.entry(hash).or_default() += len;
     }
     out
 }

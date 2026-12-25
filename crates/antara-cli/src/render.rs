@@ -7,6 +7,9 @@ use antara_core::change::{Class, Field, Kind, Record};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
+use antara_solidcraft::UNKNOWN;
+
+use crate::geometry::SAME;
 use crate::text::line;
 
 /// Version of the JSON layout.
@@ -103,6 +106,7 @@ pub fn value(field: &Field, units: bool) -> String {
         Field::Point(x, y) => format!("({}, {}){}", mm(*x), mm(*y), unit(" mm")),
         Field::Angle(n) => format!("{}{}", decimal(*n, 3), unit("°")),
         Field::Area(n) => format!("{}{}", decimal(*n, 6), unit(" mm²")),
+        Field::Volume(n) => format!("{}{}", decimal(*n, 6), unit(" mm³")),
         Field::List(items) => line(&items.join(" ")),
         Field::Digest(_) => "…".into(),
     }
@@ -117,6 +121,7 @@ pub fn json_field(field: &Field) -> Value {
         Field::Point(x, y) => json!({ "x_mm": *x as f64 / 1e6, "y_mm": *y as f64 / 1e6 }),
         Field::Angle(n) => json!({ "deg": *n as f64 / 1e3 }),
         Field::Area(n) => json!({ "mm2": *n as f64 / 1e6 }),
+        Field::Volume(n) => json!({ "mm3": *n as f64 / 1e6 }),
         Field::List(items) => json!(items),
         Field::Digest(s) => json!({ "digest": s }),
     }
@@ -156,13 +161,31 @@ pub fn json(body: Value) -> String {
     format!("{out:#}\n")
 }
 
+/// Whether to show a record. That the geometry is the same is only noted if
+/// someone asked.
+fn visible(r: &Record, shown: &BTreeSet<Class>) -> bool {
+    shown.contains(&r.class) || r.field.as_deref() == Some(SAME)
+}
+
 /// Name of the object with its kind where the name alone is not clear.
 pub fn label(r: &Record) -> String {
     let name = line(&r.name);
     match r.object_kind.as_str() {
         "symbol" | "part" | "footprint" | "drawing" | "page" | "design" | "board" => name,
+        "geometry" => "geometry".into(),
+        "dimension" if !r.about.is_empty() => format!("dimension {name} of {}", line(&r.about[0])),
         kind => format!("{kind} {name}"),
     }
+}
+
+/// `n` things of a kind: "2 sketches".
+fn count(n: usize, kind: &str) -> String {
+    let end = match kind {
+        _ if n == 1 => "",
+        _ if kind.ends_with("ch") || kind.ends_with('s') => "es",
+        _ => "s",
+    };
+    format!("{n} {kind}{end}")
 }
 
 /// What a record says about its object, for people.
@@ -196,6 +219,11 @@ pub fn sentence(r: &Record) -> String {
             )
         }
         (Kind::Derived, "pins") => pins(r),
+        (Kind::Derived, "geometry") => "geometry changed, as did parameters it uses".into(),
+        (Kind::Derived, UNKNOWN) => {
+            format!("may have changed: it uses {}", new.unwrap_or_default())
+        }
+        (_, SAME) => "no difference measured in volume, area, size, faces or centre of mass".into(),
         (_, "formatting") => "saved again without a design change".into(),
         (_, "unexplained") => "changed in a way Antara cannot explain; see --raw".into(),
         (_, "id") => "has a new ID".into(),
@@ -211,6 +239,12 @@ pub fn sentence(r: &Record) -> String {
                 format!("{field} changed")
             }
             (Some(Field::List(a)), Some(Field::List(b))) => format!("{field} {}", items(a, b)),
+            (Some(Field::Area(a)), Some(Field::Area(b))) if r.object_kind == "body" => {
+                format!("{field} {}", change(*a, *b, "mm²"))
+            }
+            (Some(Field::Volume(a)), Some(Field::Volume(b))) => {
+                format!("{field} {}", change(*a, *b, "mm³"))
+            }
             _ => {
                 let none = || "(none)".to_owned();
                 format!(
@@ -226,6 +260,18 @@ pub fn sentence(r: &Record) -> String {
     } else {
         text
     }
+}
+
+/// Two amounts in millionths and by how much they differ. Shows three
+/// decimals if that is enough to see it.
+fn change(old: i64, new: i64, unit: &str) -> String {
+    let by = new.saturating_sub(old);
+    let sign = if by > 0 { "+" } else { "" };
+    let show = |n: i64| match by.unsigned_abs() {
+        0..10_000 => decimal(n, 6),
+        _ => decimal((n as f64 / 1e3).round() as i64, 3),
+    };
+    format!("{} → {} {unit} ({sign}{})", show(old), show(new), show(by))
 }
 
 /// Added and removed pins of a net.
@@ -258,7 +304,7 @@ fn hidden(records: &[Record], shown: &BTreeSet<Class>) -> Vec<String> {
     let count = |c: &Class| {
         records
             .iter()
-            .filter(|r| r.class == *c)
+            .filter(|r| r.class == *c && r.field.as_deref() != Some(SAME))
             .map(weight)
             .sum::<usize>()
     };
@@ -290,7 +336,7 @@ fn by_file(records: &[Record]) -> BTreeMap<&str, Vec<Record>> {
 fn whole_file(records: &[Record], shown: &BTreeSet<Class>) -> Option<(Kind, String)> {
     let file = records
         .iter()
-        .find(|r| r.object_kind == "file" && r.kind != Kind::Modify)?;
+        .find(|r| r.object_kind == "file" && matches!(r.kind, Kind::Add | Kind::Delete))?;
     if records.len() == 1 || shown.len() == Class::ALL.len() {
         return None;
     }
@@ -301,13 +347,12 @@ fn whole_file(records: &[Record], shown: &BTreeSet<Class>) -> Option<(Kind, Stri
     {
         if !matches!(
             r.object_kind.as_str(),
-            "file" | "routing" | "drawing" | "board"
+            "file" | "routing" | "drawing" | "board" | "design"
         ) {
             *kinds.entry(&r.object_kind).or_default() += 1;
         }
     }
-    let count = |(kind, n): (&str, usize)| format!("{n} {kind}{}", if n == 1 { "" } else { "s" });
-    let words: Vec<String> = kinds.into_iter().map(count).collect();
+    let words: Vec<String> = kinds.into_iter().map(|(kind, n)| count(n, kind)).collect();
     Some((file.kind, words.join(", ")))
 }
 
@@ -334,7 +379,7 @@ pub fn human(records: &[Record], shown: &BTreeSet<Class>) -> String {
             continue;
         }
         let mut objects: Vec<(String, Vec<&Record>)> = Vec::new();
-        for record in records.iter().filter(|r| shown.contains(&r.class)) {
+        for record in records.iter().filter(|r| visible(r, shown)) {
             let label = match record.object_kind.as_str() {
                 "file" => String::new(),
                 _ => label(record),
@@ -420,6 +465,7 @@ pub fn compact_record(r: &Record) -> String {
         (Kind::Add, "" | "part" | "content") => show(&r.new).unwrap_or_default(),
         (Kind::Delete, "" | "part" | "content") => show(&r.old).unwrap_or_default(),
         (_, "formatting" | "id" | "unexplained") => field.to_owned(),
+        (_, SAME) => word(field),
         (_, "unreadable") => format!("unreadable {}", show(&r.new).unwrap_or_default()),
         (_, "not compared") => format!("not-compared {}", show(&r.new).unwrap_or_default()),
         (_, "rerouted") => format!(
@@ -477,10 +523,7 @@ pub fn compact(records: &[Record], shown: &BTreeSet<Class>, title: &str) -> Vec<
             out.push(format!("{sign} file {words}"));
             continue;
         }
-        let shown: Vec<_> = records
-            .iter()
-            .filter(|r| shown.contains(&r.class))
-            .collect();
+        let shown: Vec<_> = records.iter().filter(|r| visible(r, shown)).collect();
         if !shown.is_empty() {
             out.push(format!("@ {}", line(file)));
         }
@@ -505,13 +548,12 @@ pub fn summary(records: &[&Record]) -> String {
     }
     let mut words = Vec::new();
     for ((class, kind), objects) in kinds {
-        let s = if objects.len() == 1 { "" } else { "s" };
         let what = if class == Class::Placement {
             " moved"
         } else {
             ""
         };
-        words.push(format!("{} {kind}{s}{what}", objects.len()));
+        words.push(format!("{}{what}", count(objects.len(), kind)));
     }
     if let Some(r) = records
         .iter()
@@ -548,6 +590,32 @@ mod tests {
             ["1.27", "-0.5", "0", "0.000001", "100"]
         );
         assert_eq!(decimal(90_000, 3), "90");
+    }
+
+    #[test]
+    fn json_and_text_agree_on_units() {
+        let cases = [
+            (Field::Length(1_500_000), json!({ "mm": 1.5 }), "1.5 mm"),
+            (Field::Angle(90_500), json!({ "deg": 90.5 }), "90.5°"),
+            (Field::Area(2_250_000), json!({ "mm2": 2.25 }), "2.25 mm²"),
+            (
+                Field::Volume(3_000_001),
+                json!({ "mm3": 3.000001 }),
+                "3.000001 mm³",
+            ),
+        ];
+        for (field, json, text) in cases {
+            assert_eq!(json_field(&field), json);
+            assert_eq!(value(&field, true), text);
+        }
+        assert_eq!(
+            change(1_000_000_000, 1_500_000_000, "mm³"),
+            "1000 → 1500 mm³ (+500)"
+        );
+        assert_eq!(
+            change(1_000_000, 1_000_001, "mm³"),
+            "1 → 1.000001 mm³ (+0.000001)"
+        );
     }
 
     #[test]

@@ -232,6 +232,11 @@ impl Trace {
         if self.is_it(r) {
             return true;
         }
+        // The dimensions of a sketch. Their IDs only mean something in one file.
+        let mine = |id: &String| self.ids.contains(&(r.file.clone(), id.clone()));
+        if r.object_kind == "dimension" && r.about.iter().any(mine) {
+            return true;
+        }
         // The nets of a part. New automatic names say nothing about it.
         !self.nets
             && is_net(r)
@@ -330,6 +335,9 @@ pub fn blame(
                     if let Some(Field::List(gained)) = &r.new {
                         let mine = pins.iter().filter(|(_, then)| gained.contains(then));
                         found.extend(mine.map(|(now, _)| now.clone()));
+                    } else {
+                        // Such as the shape of a sketch.
+                        found.extend(r.field.clone());
                     }
                 }
                 _ => {}

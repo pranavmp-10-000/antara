@@ -1,0 +1,19 @@
+{
+  "commands": [
+    {"command": "parameters.add", "params": {"name": "wall", "expression": "4 mm"}},
+    {"command": "parameters.add", "params": {"name": "width", "expression": "wall * 10"}},
+    {"command": "sketch.create", "params": {"plane": "XY"}},
+    {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [40, 30]}},
+    {"command": "sketch.dimension", "params": {"entities": ["l1"], "value": "width"}},
+    {"command": "sketch.dimension", "params": {"entities": ["l2"], "value": "30 mm"}},
+    {"command": "sketch.finish", "params": {}},
+    {"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": "wall"}},
+    {"command": "sketch.create", "params": {"plane": "XY"}},
+    {"command": "sketch.circle.center", "params": {"center": [12, 15], "radius": 3}},
+    {"command": "sketch.finish", "params": {}},
+    {"command": "solid.extrude", "params": {"sketch": "Sketch2", "distance": "wall", "operation": "cut"}},
+    {"command": "solid.box", "params": {"corner": [60, 0, 0], "length": 10, "width": 10, "height": 10}},
+    {"command": "solid.box", "params": {"corner": [80, 0, 0], "length": 5, "width": 5, "height": 5}},
+    {"command": "component.from_bodies", "params": {"bodies": ["Body2"]}}
+  ]
+}

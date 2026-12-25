@@ -3,6 +3,7 @@
 //! This crate knows nothing about the command line or any CAD/EDA format.
 //! See `docs/ROADMAP.md` for what lands here and when.
 
+pub mod archive;
 pub mod cbor;
 pub mod change;
 mod chunk;

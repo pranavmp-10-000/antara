@@ -93,6 +93,8 @@ pub enum Field {
     Angle(i64),
     /// Square micrometres.
     Area(i64),
+    /// Millionths of a cubic millimetre.
+    Volume(i64),
     /// Several texts.
     List(Vec<String>),
     /// Stands for something too long to show; only good for comparing.
@@ -122,6 +124,7 @@ impl Field {
             Field::Area(n) => (6, Value::Int(*n)),
             Field::List(items) => (7, texts(items)),
             Field::Digest(s) => (8, Value::Text(s.clone())),
+            Field::Volume(n) => (9, Value::Int(*n)),
         };
         Value::Array(vec![Value::Int(tag), value])
     }
@@ -143,6 +146,7 @@ impl Field {
             6 => Field::Area(value.as_int()?),
             7 => Field::List(read_texts(value)?),
             8 => Field::Digest(value.as_text()?.to_owned()),
+            9 => Field::Volume(value.as_int()?),
             _ => return None,
         })
     }
@@ -304,6 +308,7 @@ mod tests {
             Field::Point(-1, 2),
             Field::Angle(90_000),
             Field::Area(7),
+            Field::Volume(-8),
             Field::List(vec!["U1.2".into()]),
             Field::Digest("00ff".into()),
         ];

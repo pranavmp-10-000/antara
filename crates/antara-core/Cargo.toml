@@ -11,6 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 fastcdc.workspace = true
 ignore.workspace = true
+zlib-rs.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

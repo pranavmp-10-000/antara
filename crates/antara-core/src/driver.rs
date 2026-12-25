@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::archive::Content;
 use crate::change::{Class, Field, Kind, Record};
 use crate::model::{Object, natural};
-use crate::repo::{Change, Snapshot, changes};
+use crate::repo::{Change, Snapshot};
 use crate::{Hash, Repo, Result};
 
 /// One state of all design files, as a driver sees it.
@@ -37,6 +38,11 @@ impl<'a> Source<'a> {
     /// Reads a file; `None` if it does not exist.
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
         self.repo.read(self.snapshot, path)
+    }
+
+    /// Like [`Source::read`], but quicker for archives.
+    pub fn content(&self, path: &str) -> Result<Option<Content>> {
+        self.repo.read_content(self.snapshot, path)
     }
 
     /// Something derived from a file's content that was kept under `name`.
@@ -105,7 +111,7 @@ pub fn compare(
     old: &Snapshot,
     new: &Snapshot,
 ) -> Result<Vec<Record>> {
-    let changes = changes(&old.files, &new.files);
+    let changes = repo.changes(old, new);
     let paths: Vec<&str> = changes.iter().map(|(p, _)| p.as_str()).collect();
     let (before, after) = (Source::new(repo, old), Source::new(repo, new));
     let mut out = Vec::new();
@@ -167,19 +173,23 @@ pub fn compare(
         }
         out.push(record);
     }
-    // Files first, parts before the nets between them, `R9` before `R10`.
-    let rank = |kind: &str| match kind {
+    // Files first, then what others follow from: parameters before features,
+    // parts before the nets between them. `R9` before `R10`.
+    let rank = |r: &Record| match r.object_kind.as_str() {
         "file" => 0,
-        "net" => 2,
-        "routing" => 3,
-        "drawing" | "page" => 4,
-        _ => 1,
+        "parameter" => 1,
+        "dimension" => 2,
+        "sketch" if r.kind == Kind::Derived => 4,
+        "net" => 5,
+        "routing" => 6,
+        "drawing" | "page" => 7,
+        _ => 3,
     };
     out.sort_by_cached_key(|r| {
         (
             r.file.clone(),
             r.class,
-            rank(&r.object_kind),
+            rank(r),
             natural(&r.name),
             r.object.clone(),
         )

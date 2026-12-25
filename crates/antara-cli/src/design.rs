@@ -10,6 +10,7 @@ use antara_core::driver::{self, Driver, Source};
 use antara_core::repo::Snapshot;
 use antara_core::{Error, Repo, Result, is_under};
 use antara_kicad::KiCad;
+use antara_solidcraft::SolidCraft;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
@@ -21,8 +22,8 @@ use crate::text::line;
 static KICAD: LazyLock<KiCad> = LazyLock::new(KiCad::default);
 
 /// Every format that Antara understands.
-pub fn drivers() -> [&'static dyn Driver; 1] {
-    [&*KICAD]
+pub fn drivers() -> [&'static dyn Driver; 2] {
+    [&*KICAD, &SolidCraft]
 }
 
 /// Compares two snapshots with every driver.
@@ -88,6 +89,9 @@ pub struct DiffArgs {
     /// Draw before, after and overlay images with kicad-cli
     #[arg(long, conflicts_with_all = ["raw", "stat", "item", "net", "class", "json", "agent"])]
     visual: bool,
+    /// Also compare the bodies of SolidCraft designs, measured by solidcraft-cli
+    #[arg(long, conflicts_with_all = ["raw", "visual"])]
+    geometry: bool,
     /// Directory for the images [default: .antara/visual]
     #[arg(long, value_name = "DIR", requires = "visual")]
     out: Option<PathBuf>,
@@ -191,6 +195,9 @@ pub fn diff(repo: &Repo, args: &DiffArgs, paths: Paths) -> Result<String> {
         return crate::visual::diff(repo, &old, &new, &files, args.out.clone(), &title);
     }
     let mut records = compare(repo, &old, &new)?;
+    if args.geometry {
+        records.extend(crate::geometry::records(repo, &old, &new, &files)?);
+    }
     args.filter.apply(&mut records, &files);
     let shown = args.filter.shown();
     Ok(match args.output.format() {

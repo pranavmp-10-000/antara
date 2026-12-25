@@ -7,13 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::schematic::{LabelKind, LibPin, Line, Point, Power, Sheet, Symbol};
+use crate::schematic::{Instance, LabelKind, LibPin, Line, Point, Power, Sheet, Symbol};
 
 /// Limits that stop a hostile hierarchy from exhausting memory.
 const MAX_DEPTH: usize = 64;
 const MAX_USES: usize = 10_000;
-/// Longest bus vector that is expanded.
-const MAX_BUS: i64 = 4096;
+/// Most members of a bus, nested ones included.
+const MAX_BUS: u64 = 4096;
 
 /// One use of a sheet file in the hierarchy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct Net {
     pub automatic: bool,
     /// Pins in order.
     pub pins: BTreeSet<Pin>,
+    /// Net classes that markers in the drawing give it.
+    pub classes: BTreeSet<String>,
 }
 
 /// The files of a design below one root sheet.
@@ -132,6 +134,11 @@ impl Design {
         design
     }
 
+    /// Path of the root file; empty for a design that could not be loaded.
+    pub fn root(&self) -> &str {
+        self.uses.first().map_or("", |u| &u.file)
+    }
+
     /// Whether a use is, or lies within, the sheet `file`.
     fn is_inside(&self, mut at: usize, file: &str) -> bool {
         loop {
@@ -160,9 +167,8 @@ impl Design {
         (in_bom, dnp)
     }
 
-    /// Reference and unit of a symbol in one use of its sheet.
-    pub fn instance<'a>(&'a self, at: &Use, symbol: &'a Symbol) -> (&'a str, i64) {
-        let found = symbol.instances.get(&at.path).or_else(|| {
+    fn find_instance<'a>(&'a self, at: &Use, symbol: &'a Symbol) -> Option<&'a Instance> {
+        symbol.instances.get(&at.path).or_else(|| {
             // KiCad 6 keeps them in the root file, without the root's UUID.
             let below = at.path[1..]
                 .split_once('/')
@@ -170,11 +176,26 @@ impl Design {
             let root = self.sheets.get(&self.uses[0].file)?;
             root.symbol_instances
                 .get(&format!("{below}/{}", symbol.uuid))
-        });
-        match found {
+        })
+    }
+
+    /// Reference and unit of a symbol in one use of its sheet.
+    pub fn instance<'a>(&'a self, at: &Use, symbol: &'a Symbol) -> (&'a str, i64) {
+        match self.find_instance(at, symbol) {
             Some(i) => (&i.reference, i.unit.unwrap_or(symbol.unit)),
             None => (symbol.property("Reference"), symbol.unit),
         }
+    }
+
+    /// Value and footprint of a symbol in one use of its sheet.
+    pub fn value_and_footprint<'a>(&'a self, at: &Use, symbol: &'a Symbol) -> (&'a str, &'a str) {
+        let (value, footprint) = (symbol.property("Value"), symbol.property("Footprint"));
+        let instance = self.find_instance(at, symbol);
+        let or = |own: &'a str, other: fn(&Instance) -> &String| match instance {
+            Some(i) if own.is_empty() => other(i).as_str(),
+            _ => own,
+        };
+        (or(value, |i| &i.value), or(footprint, |i| &i.footprint))
     }
 }
 
@@ -261,6 +282,8 @@ struct Group {
     /// Sheet symbol, and pin on its frame.
     sheet_pins: Vec<(usize, usize)>,
     no_connect: bool,
+    /// Net class markers.
+    directives: Vec<usize>,
 }
 
 /// Finds the lines through a point without looking at all of them.
@@ -359,6 +382,14 @@ fn groups(sheet: &Sheet, unit: &dyn Fn(usize) -> i64) -> Vec<Group> {
         };
         labels.push((set, i));
     }
+    let mut directives = Vec::new();
+    for (i, directive) in sheet.directives.iter().enumerate() {
+        let set = match index.through(directive.at).next() {
+            Some(line) => line,
+            None => at(&mut sets, directive.at),
+        };
+        directives.push((set, i));
+    }
     let mut sheet_pins = Vec::new();
     for (s, sub) in sheet.sheets.iter().enumerate() {
         for (p, pin) in sub.pins.iter().enumerate() {
@@ -391,6 +422,13 @@ fn groups(sheet: &Sheet, unit: &dyn Fn(usize) -> i64) -> Vec<Group> {
     let mut found: BTreeMap<usize, Group> = BTreeMap::new();
     for (set, label) in labels {
         found.entry(sets.find(set)).or_default().labels.push(label);
+    }
+    for (set, directive) in directives {
+        found
+            .entry(sets.find(set))
+            .or_default()
+            .directives
+            .push(directive);
     }
     for (set, pin) in sheet_pins {
         found
@@ -425,13 +463,15 @@ struct Member {
 
 /// The members of a bus label, or `None` if it names a single net.
 fn bus_members(text: &str, aliases: &HashMap<String, Vec<String>>) -> Option<Vec<Member>> {
-    bus_members_at(text, aliases, 0)
+    let mut budget = MAX_BUS as usize;
+    bus_members_at(text, aliases, 0, &mut budget)
 }
 
 fn bus_members_at(
     text: &str,
     aliases: &HashMap<String, Vec<String>>,
     depth: usize,
+    budget: &mut usize,
 ) -> Option<Vec<Member>> {
     if depth > 8 {
         return None;
@@ -439,7 +479,7 @@ fn bus_members_at(
     if let Some((prefix, range)) = text.strip_suffix(']').and_then(|t| t.rsplit_once('['))
         && let Some((a, b)) = range.split_once("..")
         && let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>())
-        && (a - b).abs() <= MAX_BUS
+        && a.abs_diff(b) < MAX_BUS
         && !range.contains('}')
     {
         let prefix = escape(prefix);
@@ -471,7 +511,12 @@ fn bus_members_at(
         }
     }
     for name in names {
-        let nested = bus_members_at(&name, aliases, depth + 1);
+        // An alias can contain itself several times over.
+        let Some(left) = budget.checked_sub(1) else {
+            break;
+        };
+        *budget = left;
+        let nested = bus_members_at(&name, aliases, depth + 1, budget);
         let nested = nested.map(|m| m.into_iter().map(|m| m.name).collect());
         for name in nested.unwrap_or_else(|| vec![name]) {
             let name = escape(&name);
@@ -576,6 +621,7 @@ struct Joined {
     named: HashMap<(Option<usize>, String), usize>,
     drivers: Vec<(usize, Driver)>,
     pins: Vec<(usize, Pin)>,
+    classes: Vec<(usize, String)>,
 }
 
 impl Joined {
@@ -633,6 +679,10 @@ impl Joined {
 
     fn add_group(&mut self, design: &Design, u: usize, used: &Use, sheet: &Sheet, group: &Group) {
         let set = self.sets.add();
+        for directive in &group.directives {
+            self.classes
+                .push((set, sheet.directives[*directive].class.clone()));
+        }
         let depth = used.depth;
         for label in group.labels.iter().map(|l| &sheet.labels[*l]) {
             let global = label.kind == LabelKind::Global;
@@ -676,11 +726,8 @@ impl Joined {
             let (name, kind) = alternate.map_or((&pin.name, &pin.kind), |(n, k)| (n, k));
 
             if kind == "power_in" && (lib.power.is_some() || pin.hidden) {
-                let net = if lib.power.is_some() {
-                    symbol.property("Value")
-                } else {
-                    name
-                };
+                let value = design.value_and_footprint(used, symbol).0;
+                let net = if lib.power.is_some() { value } else { name };
                 let net = &escape(net);
                 if lib.power == Some(Power::Sheet) {
                     let named = self.name(Some(u), net);
@@ -761,6 +808,11 @@ impl Joined {
                 }
             }
         }
+        for directive in &group.directives {
+            let class = &sheet.directives[*directive].class;
+            self.classes
+                .extend(by_key.values().map(|set| (*set, class.clone())));
+        }
     }
 
     fn finish(mut self) -> Vec<Net> {
@@ -774,6 +826,15 @@ impl Joined {
                 }
             }
         }
+        let mut classes: HashMap<usize, BTreeSet<String>> = HashMap::new();
+        for (set, class) in std::mem::take(&mut self.classes) {
+            if !class.is_empty() {
+                classes
+                    .entry(self.sets.find(set))
+                    .or_default()
+                    .insert(class);
+            }
+        }
         let mut nets: HashMap<usize, Net> = HashMap::new();
         for (set, pin) in std::mem::take(&mut self.pins) {
             let set = self.sets.find(set);
@@ -783,6 +844,7 @@ impl Joined {
                     name: driver.map_or_else(String::new, |d| d.name.clone()),
                     automatic: driver.is_none_or(|d| d.strength == Strength::Pin),
                     pins: BTreeSet::new(),
+                    classes: classes.remove(&set).unwrap_or_default(),
                 }
             });
             net.pins.insert(pin);

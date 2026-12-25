@@ -8,8 +8,8 @@ use antara_core::change::{Class, Field, Kind, Record};
 use antara_core::driver::{Diff, Source};
 use antara_core::model::{self, Object, natural};
 
-use crate::netlist::{Net, Pin, derive, unescape};
-use crate::project::{Cache, SCHEMATIC, Schematics};
+use crate::netlist::{Design, Net, Pin, derive, unescape};
+use crate::project::{Cache, SCHEMATIC, Schematics, pairs};
 use crate::schematic::{LibSymbol, Sheet, SubSheet, Symbol};
 
 /// A value that is compared but means nothing to a reader.
@@ -41,41 +41,58 @@ pub fn schematics(old: &Source, new: &Source, changed: &[&str], cache: &mut Cach
         }
         let side = |all: &Schematics| {
             let sheet = all.sheets.get(path).map_or(&empty, |s| s);
-            objects(sheet, &|i| all.references(path, i))
+            objects(sheet, &|i| all.describe(path, i))
         };
         let (a, b) = (side(&before), side(&after));
-        diff.records
-            .extend(model::records(path, &model::matching(&a, &b)));
+        let mut records = model::records(path, &model::matching(&a, &b));
+        // A newer KiCad writes out settings that were the default before.
+        let format = |r: &Record| r.object == "page" && r.field.as_deref() == Some("version");
+        if records.iter().any(format) {
+            for r in &mut records {
+                let setting = r.field.as_ref().is_some_and(|f| f.starts_with(SETTING));
+                if setting && r.old.is_some() != r.new.is_some() {
+                    r.class = Class::Metadata;
+                }
+            }
+        }
+        diff.records.extend(records);
         let sheet = |all: &'_ Schematics| all.sheets.get(path).cloned();
         let (a, b) = (sheet(&before), sheet(&after));
-        drawing(
-            path,
+        let (a, b) = (
             a.as_deref().unwrap_or(&empty),
             b.as_deref().unwrap_or(&empty),
-            &mut diff,
         );
+        library_variants(path, a, b, &after, &mut diff);
+        drawing(path, a, b, &mut diff);
     }
 
-    let roots: BTreeSet<&String> = before.designs.keys().chain(after.designs.keys()).collect();
-    for root in roots {
-        let (a, b) = (before.designs.get(root), after.designs.get(root));
+    for (a, b) in pairs(&before, &after) {
+        let root = b.or(a).map_or("", Design::root);
         let project = root.replace(SCHEMATIC, ".kicad_pro");
+        let sides = [a, b];
         let part = |path: &&str| {
-            [a, b]
-                .iter()
-                .flatten()
-                .any(|d| d.sheets.contains_key(*path))
-                || **path == project
+            sides.iter().flatten().any(|d| d.sheets.contains_key(*path)) || **path == project
         };
-        if !changed.iter().any(part) {
+        // Bringing a design into another changes it even if its own files
+        // stay the same.
+        let moved = a.map(Design::root) != b.map(Design::root);
+        if !moved && !changed.iter().any(part) {
             continue;
         }
-        if let Some(why) = tainted.get(root) {
+        let design = |field: &str, new: &str| {
             let class = Class::Functional;
             let record = Record::new(Kind::Modify, class, root, "nets", "design", "nets");
-            let why = format!("{why} cannot be read");
+            record.with(field, None, Some(text(new)))
+        };
+        let known = |file: &String| a.is_some_and(|a| a.missing.contains(file));
+        for file in b.iter().flat_map(|b| &b.missing).filter(|f| !known(f)) {
+            if !after.failed.iter().any(|(path, _)| path == file) {
+                diff.records.push(design("missing sheet", file));
+            }
+        }
+        if let Some(why) = sides.iter().flatten().find_map(|d| tainted.get(d.root())) {
             diff.records
-                .push(record.with("not compared", None, Some(text(&why))));
+                .push(design("not compared", &format!("{why} cannot be read")));
         } else {
             let (a, b) = (
                 a.map(derive).unwrap_or_default(),
@@ -104,10 +121,52 @@ fn tainted(before: &Schematics, after: &Schematics) -> BTreeMap<String, String> 
     out
 }
 
-fn objects(sheet: &Sheet, reference: &dyn Fn(usize) -> String) -> Vec<Object> {
+/// Reports parts that now use another variant of their library symbol with
+/// other pins. The variants are separate library symbols, so comparing those
+/// one by one does not show it.
+fn library_variants(path: &str, old: &Sheet, new: &Sheet, after: &Schematics, diff: &mut Diff) {
+    let before: HashMap<&str, &Symbol> = old.symbols.iter().map(|s| (s.uuid.as_str(), s)).collect();
+    for (i, symbol) in new.symbols.iter().enumerate() {
+        let Some(was) = before.get(symbol.uuid.as_str()) else {
+            continue;
+        };
+        // Another library symbol altogether is reported as such.
+        if was.lib_key == symbol.lib_key || was.lib_id != symbol.lib_id {
+            continue;
+        }
+        let libraries = (old.lib.get(&was.lib_key), new.lib.get(&symbol.lib_key));
+        let (Some(a), Some(b)) = libraries else {
+            continue;
+        };
+        let (a, b) = (lib_pins(a), lib_pins(b));
+        if a != b {
+            let name = after.describe(path, i).0;
+            let class = Class::Functional;
+            let record = Record::new(Kind::Modify, class, path, &symbol.uuid, "symbol", &name);
+            let (a, b) = (Some(Field::List(a)), Some(Field::List(b)));
+            diff.records.push(record.with("symbol pins", a, b));
+        }
+    }
+}
+
+/// Start of the name of a field for a setting that Antara does not know.
+const SETTING: &str = "setting ";
+
+/// Adds what the user may name freely without hiding a field of our own.
+fn extend(fields: &mut BTreeMap<String, (Class, Field)>, name: &str, class: Class, value: &str) {
+    let ours = ["value", "footprint"].contains(&name) || fields.contains_key(name);
+    let name = if ours {
+        format!("property {name}")
+    } else {
+        name.to_owned()
+    };
+    fields.entry(name).or_insert((class, text(value)));
+}
+
+fn objects(sheet: &Sheet, describe: &dyn Fn(usize) -> (String, String, String)) -> Vec<Object> {
     let mut out = Vec::new();
     for (i, symbol) in sheet.symbols.iter().enumerate() {
-        out.push(symbol_object(symbol, reference(i)));
+        out.push(symbol_object(symbol, describe(i)));
     }
     out.extend(sheet.sheets.iter().map(sheet_object));
     out.extend(sheet.lib.iter().map(|(name, lib)| lib_object(name, lib)));
@@ -137,7 +196,10 @@ pub(crate) fn is_note(property: &str) -> bool {
     matches!(property, "Datasheet" | "Description") || property.starts_with("ki_")
 }
 
-fn symbol_object(symbol: &Symbol, reference: String) -> Object {
+fn symbol_object(
+    symbol: &Symbol,
+    (reference, value, footprint): (String, String, String),
+) -> Object {
     // Power symbols and flags only matter through the nets they make.
     let power = reference.starts_with('#') || symbol.property("Reference").starts_with('#');
     let class = |c| if power { Class::Cosmetic } else { c };
@@ -191,23 +253,28 @@ fn symbol_object(symbol: &Symbol, reference: String) -> Object {
             (Class::Cosmetic, digest(&symbol.look)),
         ),
     ]);
-    for (name, value) in &symbol.properties {
-        let field = match name.as_str() {
-            // Shown as the name of the symbol.
-            "Reference" => continue,
-            "Value" => "value".to_owned(),
-            "Footprint" => "footprint".to_owned(),
-            other => other.to_owned(),
-        };
-        let important = if is_note(name) {
-            Class::Metadata
-        } else {
-            functional
-        };
-        // An empty property and none at all are the same.
-        if !value.is_empty() && value != "~" {
-            fields.entry(field).or_insert((important, text(value)));
+    // An empty property and none at all are the same.
+    let given = |value: &str| !value.is_empty() && value != "~";
+    for (name, value) in [("value", &value), ("footprint", &footprint)] {
+        if given(value) {
+            fields.insert(name.into(), (functional, text(value)));
         }
+    }
+    for (name, value) in &symbol.properties {
+        // The reference is the name of the symbol.
+        let known = matches!(name.as_str(), "Reference" | "Value" | "Footprint");
+        if !known && given(value) {
+            let class = if is_note(name) {
+                Class::Metadata
+            } else {
+                functional
+            };
+            extend(&mut fields, name, class, value);
+        }
+    }
+    for (name, value) in &symbol.other {
+        let name = format!("{SETTING}{}", name.replace('_', " "));
+        fields.insert(name, (functional, text(value)));
     }
     for (pin, function) in &symbol.alternates {
         fields.insert(format!("pin {pin} function"), (functional, text(function)));
@@ -216,7 +283,8 @@ fn symbol_object(symbol: &Symbol, reference: String) -> Object {
     Object {
         id: symbol.uuid.clone(),
         kind: "symbol",
-        key: known.then(|| reference.clone()),
+        // Each unit of a part is a symbol of its own.
+        key: known.then(|| format!("{reference} {}", symbol.unit)),
         name: if reference.is_empty() {
             "symbol".into()
         } else {
@@ -226,11 +294,18 @@ fn symbol_object(symbol: &Symbol, reference: String) -> Object {
         fields,
         at: Some(symbol.placement.at),
         reads: vec![format!("lib:{}", symbol.lib_key)],
-        summary: Some(match symbol.property("Footprint") {
-            "" => symbol.property("Value").to_owned(),
-            footprint => format!("{}, {footprint}", symbol.property("Value")),
-        }),
+        summary: Some(part_summary(&value, &footprint, symbol.dnp)),
     }
+}
+
+/// Such as `10k, R_0402, not populated`.
+fn part_summary(value: &str, footprint: &str, dnp: bool) -> String {
+    let words = [value, footprint, if dnp { "not populated" } else { "" }];
+    words
+        .into_iter()
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn sheet_object(sheet: &SubSheet) -> Object {
@@ -264,10 +339,20 @@ fn sheet_object(sheet: &SubSheet) -> Object {
             (Class::Cosmetic, Field::Point(sheet.size.0, sheet.size.1)),
         ),
     ]);
+    fields.insert(
+        "simulated".into(),
+        (Class::Metadata, Field::Bool(!sheet.exclude_from_sim)),
+    );
+    fields.insert(
+        "lines and colours".into(),
+        (Class::Cosmetic, digest(&sheet.look)),
+    );
     for (name, value) in sheet.properties.iter().filter(|p| !p.1.is_empty()) {
-        fields
-            .entry(name.clone())
-            .or_insert((Class::Metadata, text(value)));
+        extend(&mut fields, name, Class::Metadata, value);
+    }
+    for (name, value) in &sheet.other {
+        let name = format!("{SETTING}{}", name.replace('_', " "));
+        fields.insert(name, (Class::Functional, text(value)));
     }
     Object {
         id: sheet.uuid.clone(),
@@ -282,14 +367,19 @@ fn sheet_object(sheet: &SubSheet) -> Object {
     }
 }
 
-fn lib_object(name: &str, lib: &LibSymbol) -> Object {
-    let mut pins: Vec<String> = lib
+fn lib_pins(lib: &LibSymbol) -> Vec<String> {
+    let pins = lib
         .pins
         .iter()
-        .map(|p| format!("{} {} ({})", p.number, p.name, p.kind))
-        .collect();
+        .map(|p| format!("{} {} ({})", p.number, p.name, p.kind));
+    let mut pins: Vec<String> = pins.collect();
     pins.sort_by_key(|p| natural(p));
     pins.dedup();
+    pins
+}
+
+fn lib_object(name: &str, lib: &LibSymbol) -> Object {
+    let pins = lib_pins(lib);
     let class = if lib.power.is_some() {
         Class::Cosmetic
     } else {
@@ -319,45 +409,33 @@ fn drawing(path: &str, old: &Sheet, new: &Sheet, diff: &mut Diff) {
         "wire" | "junction" | "no_connect" => "wires",
         "bus" | "bus_entry" => "buses",
         "label" | "global_label" | "hierarchical_label" => "labels",
-        "netclass_flag" | "directive_label" | "rule_area" => "net class directives",
+        "netclass_flag" | "directive_label" => "net class markers",
+        "rule_area" => "rule areas",
         _ => "texts and graphics",
     };
-    let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
-    // Items of KiCad 6 can lack an ID, so equal content counts as equal.
-    let mut left: HashMap<(&str, &str), i64> = HashMap::new();
+    let mut left: BTreeMap<(&str, &str), i64> = BTreeMap::new();
     for item in &old.items {
         *left.entry((group(&item.kind), &item.source)).or_default() += 1;
     }
-    let before: BTreeMap<&str, &str> = old
-        .items
-        .iter()
-        .filter(|i| !i.uuid.is_empty())
-        .map(|i| (i.uuid.as_str(), i.source.as_str()))
-        .collect();
-    let mut edited: HashMap<&str, i64> = HashMap::new();
     for item in &new.items {
-        let kind = group(&item.kind);
-        match left.get_mut(&(kind, item.source.as_str())) {
-            Some(n) if *n > 0 => *n -= 1,
-            _ => {
-                *counts.entry(kind).or_default() += 1;
-                // Do not count the old version of an edited item again.
-                let known = before
-                    .get(item.uuid.as_str())
-                    .filter(|s| **s != item.source);
-                *edited.entry(kind).or_default() += i64::from(known.is_some());
-            }
-        }
+        *left.entry((group(&item.kind), &item.source)).or_default() -= 1;
     }
+    let mut counts: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
     for ((kind, _), n) in left {
-        *counts.entry(kind).or_default() += n;
+        let (gone, came) = counts.entry(kind).or_default();
+        *gone += n.max(0);
+        *came += (-n).max(0);
     }
-    for (kind, n) in counts {
-        let n = n - edited.get(kind).copied().unwrap_or(0);
+    for (kind, (gone, came)) in counts {
+        // An edited item is one that went and one that came.
+        let n = gone.max(came);
         if n > 0 {
-            let class = match kind {
-                "net class directives" => Class::Functional,
-                _ => Class::Cosmetic,
+            // What markers do shows in the nets.
+            let area = kind == "rule areas";
+            let class = if area {
+                Class::Functional
+            } else {
+                Class::Cosmetic
             };
             let record = Record::new(Kind::Modify, class, path, "drawing", "drawing", "drawing");
             diff.records
@@ -389,19 +467,34 @@ fn nets(root: &str, old: &[Net], new: &[Net], out: &mut Vec<Record>) {
             .collect()
     }
     let (before, after) = (symbols(old), symbols(new));
-    let fresh = after.iter().filter(|(id, _)| !before.contains_key(*id));
-    let fresh: HashMap<&str, &str> = fresh.map(|(id, reference)| (*reference, *id)).collect();
-    let moved: HashMap<&str, &str> = before
-        .iter()
-        .filter(|(id, _)| !after.contains_key(*id))
-        .filter_map(|(id, reference)| Some((*id, *fresh.get(reference)?)))
-        .collect();
+    // Units share a reference, and sometimes a pin, so pair them off in order.
+    type Gone<'a> = BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>;
+    fn only<'a>(nets: &'a [Net], other: &BTreeMap<&str, &str>) -> Gone<'a> {
+        let mut out = Gone::new();
+        for pin in nets.iter().flat_map(|n| &n.pins) {
+            let id = below_root(&pin.symbol);
+            if !other.contains_key(id) {
+                out.entry((&pin.reference, &pin.number))
+                    .or_default()
+                    .insert(id);
+            }
+        }
+        out
+    }
+    let fresh = only(new, &before);
+    let mut moved: HashMap<(&str, &str), &str> = HashMap::new();
+    for ((reference, number), ids) in only(old, &after) {
+        let now = fresh.get(&(reference, number)).into_iter().flatten();
+        moved.extend(
+            ids.into_iter()
+                .zip(now)
+                .map(|(id, now)| ((id, number), *now)),
+        );
+    }
     let old_key = |pin: &'_ Pin| -> (String, String) {
         let id = below_root(&pin.symbol);
-        (
-            moved.get(id).copied().unwrap_or(id).to_owned(),
-            pin.number.clone(),
-        )
+        let now = moved.get(&(id, pin.number.as_str())).copied();
+        (now.unwrap_or(id).to_owned(), pin.number.clone())
     };
     let new_key = |pin: &Pin| (below_root(&pin.symbol).to_owned(), pin.number.clone());
     let old_pins: Vec<BTreeMap<(String, String), &Pin>> = old
@@ -543,6 +636,10 @@ fn nets(root: &str, old: &[Net], new: &[Net], out: &mut Vec<Record>) {
             }
             out.push(renamed);
         }
+        if before.classes != net.classes {
+            let list = |net: &Net| Some(Field::List(net.classes.iter().cloned().collect()));
+            out.push(record(Kind::Modify, net).with("net class", list(before), list(net)));
+        }
         let lost = old_pins[i]
             .iter()
             .filter(|(k, _)| !new_pins[j].contains_key(*k));
@@ -577,53 +674,51 @@ struct Part {
 /// reference, such as all those that are still called `R?`.
 type PartKey = (String, String, usize);
 
-fn parts(all: &Schematics, roots: &dyn Fn(&str) -> bool) -> BTreeMap<PartKey, Part> {
-    let mut out = BTreeMap::new();
-    for (root, design) in all.designs.iter().filter(|(root, _)| roots(root)) {
-        // Parts by reference, each with the units found so far.
-        let mut found: BTreeMap<String, Vec<(Part, BTreeSet<i64>)>> = BTreeMap::new();
-        for at in &design.uses {
-            for symbol in &design.sheets[&at.file].symbols {
-                let (reference, unit) = design.instance(at, symbol);
-                let (in_bom, dnp) = design.sheet_flags(at);
-                if reference.starts_with('#') || !symbol.in_bom || !in_bom {
-                    continue;
-                }
-                let mut part = Part {
-                    value: symbol.property("Value").into(),
-                    footprint: symbol.property("Footprint").into(),
-                    symbol: symbol.lib_id.clone(),
-                    dnp: symbol.dnp || dnp,
-                    ..Part::default()
-                };
-                let other = symbol.properties.iter().filter(|(name, value)| {
-                    !matches!(name.as_str(), "Reference" | "Value" | "Footprint")
-                        && !is_note(name)
-                        && !value.is_empty()
-                        && value != "~"
-                });
-                part.properties = other.cloned().collect();
-                // The units of a part share one line.
-                let same = found.entry(reference.to_owned()).or_default();
-                let other_unit = same
-                    .iter_mut()
-                    .find(|(p, units)| p.symbol == part.symbol && !units.contains(&unit));
-                match other_unit {
-                    Some((_, units)) => {
-                        units.insert(unit);
-                    }
-                    None => same.push((part, BTreeSet::from([unit]))),
-                }
+/// Lists the parts of a design under the name of `root`.
+fn parts(root: &str, design: &Design, out: &mut BTreeMap<PartKey, Part>) {
+    // Parts by reference, each with the units found so far.
+    let mut found: BTreeMap<String, Vec<(Part, BTreeSet<i64>)>> = BTreeMap::new();
+    for at in &design.uses {
+        for symbol in &design.sheets[&at.file].symbols {
+            let (reference, unit) = design.instance(at, symbol);
+            let (in_bom, dnp) = design.sheet_flags(at);
+            if reference.starts_with('#') || !symbol.in_bom || !in_bom {
+                continue;
             }
-        }
-        for (reference, mut same) in found {
-            same.sort_by(|(a, _), (b, _)| (&a.value, &a.footprint).cmp(&(&b.value, &b.footprint)));
-            for (n, (part, _)) in same.into_iter().enumerate() {
-                out.insert((root.clone(), reference.clone(), n), part);
+            let (value, footprint) = design.value_and_footprint(at, symbol);
+            let mut part = Part {
+                value: value.into(),
+                footprint: footprint.into(),
+                symbol: symbol.lib_id.clone(),
+                dnp: symbol.dnp || dnp,
+                ..Part::default()
+            };
+            let other = symbol.properties.iter().filter(|(name, value)| {
+                !matches!(name.as_str(), "Reference" | "Value" | "Footprint")
+                    && !is_note(name)
+                    && !value.is_empty()
+                    && value != "~"
+            });
+            part.properties = other.cloned().collect();
+            // The units of a part share one line.
+            let same = found.entry(reference.to_owned()).or_default();
+            let other_unit = same
+                .iter_mut()
+                .find(|(p, units)| p.symbol == part.symbol && !units.contains(&unit));
+            match other_unit {
+                Some((_, units)) => {
+                    units.insert(unit);
+                }
+                None => same.push((part, BTreeSet::from([unit]))),
             }
         }
     }
-    out
+    for (reference, mut same) in found {
+        same.sort_by(|(a, _), (b, _)| (&a.value, &a.footprint).cmp(&(&b.value, &b.footprint)));
+        for (n, (part, _)) in same.into_iter().enumerate() {
+            out.insert((root.to_owned(), reference.clone(), n), part);
+        }
+    }
 }
 
 /// Differences in the parts of a design, by reference designator.
@@ -646,13 +741,34 @@ pub fn bom(old: &Source, new: &Source, files: &dyn Fn(&str) -> bool) -> Result<B
     let before = Schematics::load(old, &mut cache)?;
     let after = Schematics::load(new, &mut cache)?;
     let tainted = tainted(&before, &after);
-    let roots = |root: &str| files(root) && !tainted.contains_key(root);
-    let any = before
-        .designs
-        .keys()
-        .chain(after.designs.keys())
-        .any(|root| files(root));
-    let (a, b) = (parts(&before, &roots), parts(&after, &roots));
+    let (mut a, mut b) = (BTreeMap::new(), BTreeMap::new());
+    let mut failed = [&before.failed[..], &after.failed[..]].concat();
+    let mut any = false;
+    for (old, new) in pairs(&before, &after) {
+        let sides = [old, new];
+        let root = new.or(old).map_or("", Design::root);
+        if !sides.iter().flatten().any(|d| files(d.root())) {
+            continue;
+        }
+        any = true;
+        if sides
+            .iter()
+            .flatten()
+            .any(|d| tainted.contains_key(d.root()))
+        {
+            continue;
+        }
+        if let Some(old) = old {
+            parts(root, old, &mut a);
+        }
+        if let Some(new) = new {
+            parts(root, new, &mut b);
+            let missing = new.missing.iter();
+            failed.extend(
+                missing.map(|f| (f.clone(), format!("{root} uses it, but it is not here"))),
+            );
+        }
+    }
     let mut records = Vec::new();
     let mut keys: Vec<_> = a.keys().chain(b.keys()).collect();
     keys.sort_by_key(|(root, reference, n)| (root.clone(), natural(reference), *n));
@@ -674,12 +790,7 @@ pub fn bom(old: &Source, new: &Source, files: &dyn Fn(&str) -> bool) -> Result<B
             let id = format!("part:{}{number}", key.1);
             Record::new(kind, Class::Functional, &key.0, &id, "part", &key.1)
         };
-        let describe = |p: &Part| {
-            let words = [&p.value, &p.footprint]
-                .into_iter()
-                .filter(|w| !w.is_empty());
-            text(&words.cloned().collect::<Vec<_>>().join(", "))
-        };
+        let describe = |p: &Part| text(&part_summary(&p.value, &p.footprint, p.dnp));
         match (a.get(key), b.get(key)) {
             (None, Some(p)) => {
                 records.push(record(Kind::Add).with("part", None, Some(describe(p))));
@@ -715,7 +826,7 @@ pub fn bom(old: &Source, new: &Source, files: &dyn Fn(&str) -> bool) -> Result<B
     let quantities = quantities
         .map(|((v, f), (a, b))| (v.to_owned(), f.to_owned(), a, b))
         .collect();
-    let mut failed = [before.failed, after.failed].concat();
+    failed.sort();
     failed.dedup();
     Ok(BomDiff {
         records,

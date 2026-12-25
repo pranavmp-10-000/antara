@@ -82,22 +82,79 @@ impl Schematics {
         })
     }
 
-    /// References of a symbol in every use of its file, joined for display.
-    pub fn references(&self, file: &str, index: usize) -> String {
+    /// References of a symbol in every use of its file, joined for display, and
+    /// its value and footprint.
+    pub fn describe(&self, file: &str, index: usize) -> (String, String, String) {
         let Some(sheet) = self.sheets.get(file) else {
-            return String::new();
+            return Default::default();
         };
         let symbol = &sheet.symbols[index];
         let mut names = BTreeSet::new();
+        let mut found = None;
         for design in self.designs.values() {
             for at in design.uses.iter().filter(|u| u.file == file) {
                 names.insert(design.instance(at, symbol).0);
+                found = found.or(Some(design.value_and_footprint(at, symbol)));
             }
+        }
+        if names.is_empty() {
+            names.insert(symbol.property("Reference"));
         }
         let mut names: Vec<&str> = names.into_iter().collect();
         names.sort_by_key(|n| natural(n));
-        names.join(", ")
+        let own = (symbol.property("Value"), symbol.property("Footprint"));
+        let (value, footprint) = found.unwrap_or(own);
+        (names.join(", "), value.into(), footprint.into())
     }
+}
+
+/// Which designs of two snapshots to compare with each other.
+///
+/// Usually those with the same root. But a design can become a sheet of a new
+/// one, or the reverse; then the new root takes its place. And a sheet that a
+/// design no longer uses is not a design of its own just because its file is
+/// still there.
+pub fn pairs<'a>(
+    before: &'a Schematics,
+    after: &'a Schematics,
+) -> Vec<(Option<&'a Design>, Option<&'a Design>)> {
+    // The design on the other side that has this root as one of its sheets.
+    fn around<'a>(root: &str, other: &'a Schematics) -> Option<(&'a String, &'a Design)> {
+        other
+            .designs
+            .iter()
+            .find(|(name, d)| *name != root && d.sheets.contains_key(root))
+    }
+    let mut out = Vec::new();
+    let mut taken = BTreeSet::new();
+    for (root, old) in &before.designs {
+        if let Some(new) = after.designs.get(root) {
+            out.push((Some(old), Some(new)));
+        } else if let Some((name, new)) = around(root, after) {
+            if !before.designs.contains_key(name) && taken.insert(name) {
+                out.push((Some(old), Some(new)));
+            }
+        } else {
+            out.push((Some(old), None));
+        }
+    }
+    let mut used = BTreeSet::new();
+    for (root, new) in &after.designs {
+        if before.designs.contains_key(root) || taken.contains(root) {
+            continue;
+        }
+        if let Some((name, old)) = around(root, before) {
+            // The old root is gone, so its first sheet that became a root
+            // takes over; the design is not listed as deleted as well.
+            if !after.designs.contains_key(name) && used.insert(name) {
+                out.retain(|(o, n)| !(n.is_none() && o.is_some_and(|o| o.root() == old.root())));
+                out.push((Some(old), Some(new)));
+            }
+        } else {
+            out.push((None, Some(new)));
+        }
+    }
+    out
 }
 
 type Parsed = std::result::Result<Arc<Sheet>, String>;

@@ -72,6 +72,9 @@ pub struct LibSymbol {
 pub struct Instance {
     pub reference: String,
     pub unit: Option<i64>,
+    /// KiCad 6 could keep these here and leave the property empty.
+    pub value: String,
+    pub footprint: String,
 }
 
 /// A placed symbol.
@@ -96,6 +99,8 @@ pub struct Symbol {
     pub instances: BTreeMap<String, Instance>,
     /// Where the texts are drawn, and other things that only affect looks.
     pub look: String,
+    /// Settings that Antara has no name for, so that a change still shows.
+    pub other: Vec<(String, String)>,
 }
 
 impl Symbol {
@@ -166,6 +171,19 @@ pub struct SubSheet {
     pub size: Point,
     /// Properties other than name and file.
     pub properties: Vec<(String, String)>,
+    pub exclude_from_sim: bool,
+    /// Lines and colours.
+    pub look: String,
+    /// Settings that Antara has no name for.
+    pub other: Vec<(String, String)>,
+}
+
+/// A marker that gives the net it touches a net class.
+#[derive(Debug, Clone)]
+pub struct Directive {
+    pub at: Point,
+    /// Such as `HV`.
+    pub class: String,
 }
 
 /// Something that only matters for the drawing, or that Antara has no name for.
@@ -193,6 +211,8 @@ pub struct Sheet {
     /// References of KiCad 6, which only the root file holds, by path of the
     /// symbol.
     pub symbol_instances: HashMap<String, Instance>,
+    /// Net class markers.
+    pub directives: Vec<Directive>,
     /// Wires, labels, texts and graphics, for comparison.
     pub items: Vec<Item>,
     /// Title block, paper and other settings of the page.
@@ -290,6 +310,17 @@ impl Sheet {
                 self.labels.push(Label { kind, text, at });
                 self.other(node);
             }
+            "netclass_flag" | "directive_label" => {
+                let class = properties(node)
+                    .into_iter()
+                    .find(|(name, _)| name == "Netclass");
+                let class = class.map_or_else(String::new, |(_, class)| class);
+                self.directives.push(Directive {
+                    at: point(node.get("at")),
+                    class,
+                });
+                self.other(node);
+            }
             // Page numbers are per project; KiCad rewrites them freely.
             "sheet_instances" | "" => {}
             "title_block" => {
@@ -349,7 +380,81 @@ fn instance(path: Node) -> Instance {
     Instance {
         reference: text(path, "reference"),
         unit,
+        value: text(path, "value"),
+        footprint: text(path, "footprint"),
     }
+}
+
+/// Children of a symbol that are read one by one, or that say nothing.
+const SYMBOL: &[&str] = &[
+    "at",
+    "body_style",
+    "convert",
+    "default_instance",
+    "dnp",
+    "exclude_from_sim",
+    "fields_autoplaced",
+    "in_bom",
+    "instances",
+    "lib_id",
+    "lib_name",
+    "mirror",
+    "on_board",
+    "pin",
+    "property",
+    "unit",
+    "uuid",
+];
+
+/// The same for a sheet.
+const SHEET: &[&str] = &[
+    "at",
+    "dnp",
+    "exclude_from_sim",
+    "fields_autoplaced",
+    "fill",
+    "in_bom",
+    "instances",
+    "on_board",
+    "pin",
+    "property",
+    "size",
+    "stroke",
+    "uuid",
+];
+
+/// Everything that is not in `known`, by name. What one use of a sheet has
+/// beyond a reference and a unit, such as variants, counts as well.
+fn other(node: Node, known: &[&str]) -> Vec<(String, String)> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in node
+        .items()
+        .skip(1)
+        .filter(|i| i.is_list() && !known.contains(&i.name()))
+    {
+        found
+            .entry(item.name().into())
+            .or_default()
+            .push(squeeze(item, &[]));
+    }
+    let paths = node.get("instances").into_iter().flat_map(|i| i.items());
+    for path in paths.flat_map(|project| project.all("path")) {
+        for item in path.items().skip(1).filter(|i| i.is_list()) {
+            if !matches!(
+                item.name(),
+                "reference" | "unit" | "page" | "value" | "footprint"
+            ) {
+                found
+                    .entry(item.name().into())
+                    .or_default()
+                    .push(squeeze(item, &[]));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(name, all)| (name, all.join(" ")))
+        .collect()
 }
 
 fn symbol(node: Node) -> Symbol {
@@ -397,6 +502,7 @@ fn symbol(node: Node) -> Symbol {
         dnp: node.flag("dnp"),
         exclude_from_sim: node.flag("exclude_from_sim"),
         properties: properties(node),
+        other: other(node, SYMBOL),
         alternates: node
             .all("pin")
             .filter_map(|p| Some((p.arg(1).into_owned(), p.value("alternate")?.into_owned())))
@@ -447,6 +553,12 @@ fn sub_sheet(node: Node) -> SubSheet {
         at: point(node.get("at")),
         size: point(node.get("size")),
         properties,
+        exclude_from_sim: node.flag("exclude_from_sim"),
+        look: ["stroke", "fill"]
+            .iter()
+            .filter_map(|n| Some(squeeze(node.get(n)?, &[])))
+            .collect(),
+        other: other(node, SHEET),
     }
 }
 

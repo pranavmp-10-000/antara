@@ -123,7 +123,9 @@ pub fn is_about(r: &Record, name: &str) -> bool {
 
 /// Whether a record is about the net `name`.
 pub fn is_net(r: &Record, name: &str) -> bool {
-    r.object_kind == "net" && (r.name == name || r.old_name.as_deref() == Some(name))
+    // A net of the root sheet is called `/SDA`, but people say `SDA`.
+    let same = |net: &str| net == name || net.strip_prefix('/') == Some(name);
+    r.object_kind == "net" && (same(&r.name) || r.old_name.as_deref().is_some_and(same))
 }
 
 impl Filter {
@@ -192,11 +194,19 @@ pub fn diff(repo: &Repo, args: &DiffArgs, paths: Paths) -> Result<String> {
             out
         }
         Format::Compact => {
+            if !args.filter.class.is_empty() {
+                records.retain(|r| shown.contains(&r.class));
+            }
             let lines = render::compact(&records, &shown, &format!("diff {title}"));
             args.output.limit(lines, 1)
         }
         Format::Human if args.stat => render::stat(&records),
-        Format::Human => render::human(&records, &shown),
+        Format::Human => {
+            if !args.filter.class.is_empty() {
+                records.retain(|r| shown.contains(&r.class));
+            }
+            render::human(&records, &shown)
+        }
     })
 }
 

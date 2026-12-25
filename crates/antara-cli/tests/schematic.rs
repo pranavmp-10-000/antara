@@ -371,7 +371,7 @@ fn net_class_areas_are_compared() {
     s.commit("first");
     s.write("a.kicad_sch", with(&[2, 3]));
     let diff = s.ok(&["diff"]);
-    assert!(diff.contains("1 net class directives changed"), "{diff}");
+    assert!(diff.contains("1 rule areas changed"), "{diff}");
 }
 
 /// KiCad 10 keeps bus aliases in the project file.
@@ -472,4 +472,210 @@ fn context_mentions_nets_changed_from_a_lower_sheet() {
         context.contains("\n= probe.kicad_sch functional="),
         "{context}"
     );
+}
+
+fn changed(old: &str, new: &str, args: &[&str]) -> String {
+    assert_ne!(old, new);
+    let s = Sandbox::new();
+    s.write("main.kicad_sch", old);
+    s.commit("first");
+    s.write("main.kicad_sch", new);
+    s.ok(args)
+}
+
+/// KiCad 6 could keep values only in the root file.
+#[test]
+fn values_from_symbol_instances() {
+    let new = pair().text();
+    let instances = "(symbol_instances\n\
+        (path \"/id-R12\" (reference \"R12\") (unit 1) (value \"10k\") (footprint \"R_0402\"))\n\
+        (path \"/id-R13\" (reference \"R13\") (unit 1) (value \"1k\") (footprint \"R_0402\")))\n)\n";
+    let mut old = new.strip_suffix(")\n").unwrap().to_owned() + instances;
+    for name in ["R12", "R13"] {
+        let own =
+            format!("(instances (project \"p\" (path \"/root\" (reference \"{name}\") (unit 1))))");
+        assert!(old.contains(&own));
+        old = old.replace(&own, "");
+    }
+    for text in ["10k", "1k", "R_0402"] {
+        let (value, empty) = (format!(" \"{text}\" (at 0"), " \"\" (at 0");
+        old = old.replace(&value, empty);
+    }
+    let diff = changed(&old, &new, &["diff", "--agent"]);
+    assert!(diff.contains(" functional=0 "), "{diff}");
+    assert!(!changed(&old, &new, &["bom", "diff"]).contains("R12"));
+}
+
+#[test]
+fn unknown_settings_and_clashing_names_still_show() {
+    let old = pair().text();
+    let with = |extra: &str| old.replacen("(unit 1) (uuid", &format!("(unit 1) {extra} (uuid"), 1);
+    let diff = changed(&old, &with("(in_pos_files no)"), &["diff"]);
+    assert!(
+        diff.contains("R12  setting in pos files (none) → (in_pos_files no)"),
+        "{diff}"
+    );
+    let (a, b) = (
+        "(property \"position\" \"A\")",
+        "(property \"position\" \"B\")",
+    );
+    let diff = changed(&with(a), &with(b), &["diff"]);
+    assert!(diff.contains("R12  property position A → B"), "{diff}");
+    let variant = old.replacen(
+        "(unit 1)))))",
+        "(unit 1) (variant (name \"x\") (dnp yes))))))",
+        1,
+    );
+    assert!(changed(&old, &variant, &["diff"]).contains("setting variant"));
+}
+
+fn sheet(name: &str, file: &str) -> String {
+    format!(
+        "(sheet (at 200 200) (size 10 10) (uuid \"s-{name}\") (property \"Sheetname\" \"{name}\") \
+         (property \"Sheetfile\" \"{file}\"))\n"
+    )
+}
+
+fn append(text: &str, more: &str) -> String {
+    format!("{}{more})\n", text.strip_suffix(")\n").unwrap())
+}
+
+#[test]
+fn a_design_that_becomes_a_sheet() {
+    let s = repo(&pair());
+    let empty = Schematic {
+        parts: vec![],
+        wires: vec![],
+        labels: vec![],
+        ..pair()
+    };
+    let top = append(&empty.text(), &sheet("m", "main.kicad_sch")).replace("\"root\"", "\"top\"");
+    s.write("top.kicad_sch", top);
+    let main = pair().text().replace("\"/root\"", "\"/top/s-m\"");
+    s.write("main.kicad_sch", main);
+    s.ok(&["add", "."]);
+    let diff = s.ok(&["diff", "--agent"]);
+    assert!(!diff.contains("- net") && !diff.contains("- R"), "{diff}");
+    let bom = s.ok(&["bom", "diff", "--agent"]);
+    assert_eq!(bom.lines().count(), 1, "the same parts: {bom}");
+}
+
+#[test]
+fn a_sheet_that_is_no_longer_used() {
+    let s = Sandbox::new();
+    let child = pair()
+        .text()
+        .replace("R1", "R5")
+        .replace("\"/root\"", "\"/root/s-c\"");
+    s.write("child.kicad_sch", child);
+    s.write(
+        "main.kicad_sch",
+        append(&pair().text(), &sheet("c", "child.kicad_sch")),
+    );
+    s.commit("first");
+    s.write("main.kicad_sch", pair().text());
+    let bom = s.ok(&["bom", "diff", "--agent"]);
+    assert!(bom.contains("- R52") && !bom.contains("+ "), "{bom}");
+    assert!(bom.contains("qty 10k R_0402 2 > 1"), "{bom}");
+}
+
+#[test]
+fn a_missing_sheet_file_is_mentioned() {
+    let old = pair().text();
+    let new = append(&old, &sheet("c", "child.kicad_sch"));
+    assert!(changed(&old, &new, &["diff"]).contains("missing sheet (none) → child.kicad_sch"));
+    let bom = changed(&old, &new, &["bom", "diff"]);
+    assert!(bom.contains("warning: child.kicad_sch is missing"), "{bom}");
+}
+
+/// Both units of a part get new IDs, as after cut and paste.
+#[test]
+fn units_of_one_part_keep_apart() {
+    let s = Sandbox::new();
+    let old = fixture("probe/probe.kicad_sch");
+    s.write("child.kicad_sch", fixture("probe/child.kicad_sch"));
+    s.write("probe.kicad_sch", &old);
+    s.commit("first");
+    let mut new = String::new();
+    for (n, part) in old.split("(symbol (lib_id \"T:DUAL\")").enumerate() {
+        let part = if n == 0 {
+            part.into()
+        } else {
+            part.replacen("(uuid \"1", "(uuid \"9", 1)
+        };
+        new += &(if n == 0 {
+            part
+        } else {
+            format!("(symbol (lib_id \"T:DUAL\"){part}")
+        });
+    }
+    assert_ne!(new, old);
+    s.write("probe.kicad_sch", new);
+    let diff = s.ok(&["diff", "--agent"]);
+    assert!(diff.contains(" functional=0 "), "{diff}");
+}
+
+#[test]
+fn net_class_markers_belong_to_nets() {
+    let marker = |id: &str, class: &str, x: f64| {
+        format!(
+            "(netclass_flag \"\" (length 2.54) (at {x} 12.7 0) (uuid \"{id}\") \
+             (property \"Netclass\" \"{class}\"))\n"
+        )
+    };
+    let text = pair().text();
+    let old = append(&text, &marker("m", "HV", 16.51));
+    // Along the same wire.
+    let moved = append(&text, &marker("m", "HV", 19.05));
+    let diff = changed(&old, &moved, &["diff", "--agent"]);
+    assert!(
+        diff.contains(" functional=0 ") && diff.contains(" cosmetic=1 "),
+        "{diff}"
+    );
+    let other = append(
+        &text,
+        &(marker("m", "LV", 16.51) + &marker("n", "HV", 19.05)),
+    );
+    let diff = changed(&old, &other, &["diff"]);
+    assert!(diff.contains("net class +LV"), "{diff}");
+}
+
+#[test]
+fn another_variant_of_a_library_symbol() {
+    let old = pair().text();
+    let variant = "(symbol \"R_1\" (symbol \"R_1_1_1\" (pin input line (at -2.54 0 0) (name \"~\") \
+                   (number \"1\")) (pin passive line (at 2.54 0 0) (name \"~\") (number \"2\"))))";
+    let new = old
+        .replacen("(lib_symbols ", &format!("(lib_symbols {variant} "), 1)
+        .replacen("(symbol (lib_id", "(symbol (lib_name \"R_1\") (lib_id", 1);
+    let diff = changed(&old, &new, &["diff"]);
+    assert!(
+        diff.contains("R12  symbol pins +1 ~ (input), -1 ~ (passive)"),
+        "{diff}"
+    );
+}
+
+#[test]
+fn hostile_buses_are_bounded() {
+    let members = "\"{a}\" ".repeat(40);
+    let more = format!(
+        "(bus_alias \"a\" (members {members}))\n(label \"{{a}}\" (at 90 90 0))\n\
+         (label \"D[-9223372036854775808..9223372036854775807]\" (at 99 99 0))\n"
+    );
+    let old = pair().text();
+    changed(&old, &append(&old, &more), &["diff"]);
+}
+
+#[test]
+fn filters_and_summaries() {
+    let old = pair().text();
+    let new = append(&old, "(label \"IN\" (at 22.86 12.7 0) (uuid \"x\"))\n");
+    let diff = changed(&old, &new, &["diff", "--net", "IN"]);
+    assert!(diff.contains("net /IN"), "{diff}");
+    let all = changed(&old, &new, &["diff", "--class", "functional"]);
+    assert!(!all.contains("--all"), "{all}");
+    let part = "(symbol (lib_id \"Device:R\") (at 90 90 0) (dnp yes) (uuid \"n\") \
+                (property \"Reference\" \"R9\") (property \"Value\" \"0\"))\n";
+    let diff = changed(&old, &append(&old, part), &["diff"]);
+    assert!(diff.contains("R9  added (0, not populated)"), "{diff}");
 }

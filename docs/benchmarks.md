@@ -33,7 +33,7 @@ scripts/benchmark.sh <git-repo> [<directory-in-repo>]
 
 | Board | Size | First | Again | Peak memory, first |
 | --- | --- | --- | --- | --- |
-| `jetson-agx-thor-baseboard` | 85 MB | 1.41 s | 0.13 s | 1.1 GB |
+| `jetson-agx-thor-baseboard` | 85 MB | 1.49 s | 0.14 s | 1.1 GB |
 | `vme-wren` | 70 MB | 0.95 s | 0.15 s | 0.7 GB |
 
 The gate of phase 4 is 2 s and 0.2 s for a board of 20 MB.

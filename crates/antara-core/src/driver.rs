@@ -87,6 +87,11 @@ pub trait Driver {
     /// this driver handles.
     fn diff(&self, old: &Source, new: &Source, changed: &[&str]) -> Result<Diff>;
 
+    /// Whether two versions of a file, for which `diff` found nothing to
+    /// report, really say the same. Keeps gaps in a driver from passing for
+    /// "no design change".
+    fn same_content(&self, old: &Source, new: &Source, path: &str) -> Result<bool>;
+
     /// The objects of one file, with the same identities as in the records.
     fn objects(&self, source: &Source, path: &str) -> Result<Vec<Object>>;
 }
@@ -150,8 +155,15 @@ pub fn compare(
             if described.contains(path) {
                 continue;
             }
-            // Different bytes with the same meaning.
-            record = record.with("formatting", None, None);
+            let driver = drivers.iter().find(|d| d.handles(path));
+            let same = driver.map_or(Ok(true), |d| d.same_content(&before, &after, path))?;
+            if same {
+                // Different bytes with the same meaning.
+                record = record.with("formatting", None, None);
+            } else {
+                record.class = Class::Functional;
+                record = record.with("unexplained", None, None);
+            }
         }
         out.push(record);
     }

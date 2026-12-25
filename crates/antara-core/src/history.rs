@@ -6,6 +6,7 @@
 //! is missing, damaged or from other drivers is computed again.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 
 use crate::cbor::{Map, Value};
 use crate::change::{Class, Field, Kind, Record};
@@ -100,8 +101,9 @@ fn across_damage(
             break;
         };
         next = repo.store.commit(&hash)?.parents.first().copied();
-        let Some(older) = next else { break };
-        let found = driver::compare(repo, drivers, &repo.snapshot_commit(Some(&older))?, new)?;
+        // Before the first commit there was nothing, which is easy to read.
+        let older = repo.snapshot_commit(next.as_ref())?;
+        let found = driver::compare(repo, drivers, &older, new)?;
         let still = unread(&found);
         let readable: Vec<String> = missing.difference(&still).cloned().collect();
         out.extend(found.into_iter().filter(|r| readable.contains(&r.file)));
@@ -165,6 +167,16 @@ impl Trace {
         let mut trace = Trace::item("");
         trace.ids.insert((file.into(), id.into()));
         trace
+    }
+
+    /// Tells which object in a file has the name at the commit where the
+    /// search starts. In that file, others that had it before do not count.
+    pub fn seed(&mut self, file: &str, object: &crate::model::Object) {
+        if self.is_called(&object.name) && (object.kind == "net") == self.nets {
+            self.ids.insert((file.into(), plain(&object.id)));
+            self.closed
+                .insert((file.into(), group(object.kind).to_owned()));
+        }
     }
 
     /// Whether a record is about the thing itself, not just about its nets.
@@ -250,6 +262,13 @@ fn group(kind: &str) -> &str {
     if kind == "routing" { "net" } else { kind }
 }
 
+/// Whether parts in `other` can have pins on the nets of `file`: the same
+/// kind of file, in the same directory or below, as the sheets of a schematic.
+fn same_design(file: &str, other: &str) -> bool {
+    let (file, other) = (Path::new(file), Path::new(other));
+    file.extension() == other.extension() && file.parent().is_none_or(|dir| other.starts_with(dir))
+}
+
 /// Who last changed one field of an object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blame {
@@ -333,7 +352,7 @@ pub fn blame(
         let renames: BTreeMap<&str, &str> = all
             .iter()
             .filter(|r| r.kind == Kind::Rename && !is_net(r))
-            .filter(|r| r.file == file || r.object_kind == "symbol")
+            .filter(|r| same_design(file, &r.file))
             .filter_map(|r| Some((r.name.as_str(), r.old_name.as_deref()?)))
             .flat_map(|(new, old)| new.split(", ").zip(old.split(", ")))
             .collect();

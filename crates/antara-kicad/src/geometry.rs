@@ -89,11 +89,20 @@ pub fn points(pts: Node) -> Vec<Point> {
 }
 
 impl Shape {
+    /// A closed chain of points.
+    pub fn closed(points: Vec<Point>) -> Shape {
+        Shape {
+            points,
+            closed: true,
+        }
+    }
     /// Its course to a hundredth of a millimetre, whichever end or corner it
     /// starts from. How KiCad stores an arc has changed twice, and converting
     /// one rounds.
     pub fn describe(&self) -> String {
-        let round = |n: i64| (n + JOINED / 2).div_euclid(JOINED);
+        // Designs use multiples of 0.005 mm, so keep the limits between two
+        // steps away from those.
+        let round = |n: i64| (n + JOINED / 4).div_euclid(JOINED);
         let points = &self.points;
         let mut marks: Vec<Point> = points.clone();
         if !self.closed && points.len() > 2 {

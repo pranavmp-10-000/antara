@@ -57,8 +57,19 @@ pub fn log(
     mut trace: Trace,
     output: &Output,
 ) -> Result<String> {
+    let start = repo.resolve(rev)?;
+    let snapshot = repo.snapshot_commit(Some(&start))?;
+    let source = Source::new(repo, &snapshot);
+    for path in source.paths() {
+        let wanted = limits.path.as_ref().is_none_or(|p| is_under(path, p));
+        for driver in drivers().iter().filter(|d| wanted && d.handles(path)) {
+            for object in driver.objects(&source, path)? {
+                trace.seed(path, &object);
+            }
+        }
+    }
     let mut found: Vec<(Hash, Commit, Vec<Record>)> = Vec::new();
-    for (hash, commit) in repo.log(&repo.resolve(rev)?)? {
+    for (hash, commit) in repo.log(&start)? {
         if found.len() == limits.max {
             break;
         }

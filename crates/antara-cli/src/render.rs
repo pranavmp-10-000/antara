@@ -197,6 +197,7 @@ pub fn sentence(r: &Record) -> String {
         }
         (Kind::Derived, "pins") => pins(r),
         (_, "formatting") => "saved again without a design change".into(),
+        (_, "unexplained") => "changed in a way Antara cannot explain; see --raw".into(),
         (_, "id") => "has a new ID".into(),
         (_, "rerouted") => {
             let count = |f: Option<String>| f.unwrap_or_else(|| "0".into());
@@ -418,7 +419,7 @@ pub fn compact_record(r: &Record) -> String {
         }
         (Kind::Add, "" | "part" | "content") => show(&r.new).unwrap_or_default(),
         (Kind::Delete, "" | "part" | "content") => show(&r.old).unwrap_or_default(),
-        (_, "formatting" | "id") => field.to_owned(),
+        (_, "formatting" | "id" | "unexplained") => field.to_owned(),
         (_, "unreadable") => format!("unreadable {}", show(&r.new).unwrap_or_default()),
         (_, "not compared") => format!("not-compared {}", show(&r.new).unwrap_or_default()),
         (_, "rerouted") => format!(
@@ -518,6 +519,7 @@ pub fn summary(records: &[&Record]) -> String {
     {
         words.push(match r.field.as_deref() {
             Some("formatting") => "no design change".into(),
+            Some("unexplained") => "changed in an unknown way".into(),
             Some("unreadable") => "cannot be read as a design".into(),
             _ => return String::new(),
         });

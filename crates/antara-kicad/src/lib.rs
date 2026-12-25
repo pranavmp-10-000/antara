@@ -58,6 +58,24 @@ impl Driver for KiCad {
         Ok(diff)
     }
 
+    fn same_content(&self, old: &Source, new: &Source, path: &str) -> Result<bool> {
+        if ![SCHEMATIC, BOARD, rules::RULES]
+            .iter()
+            .any(|end| path.ends_with(end))
+        {
+            return Ok(true);
+        }
+        let print = |source: &Source| -> Result<Option<u64>> {
+            // KiCad gives out new IDs and edit times freely.
+            let skip = &["uuid", "tstamp", "tedit"];
+            let text = source.text(path)?.unwrap_or_default();
+            Ok(sexpr::Document::parse(&text)
+                .ok()
+                .map(|doc| doc.fingerprint(skip)))
+        };
+        Ok(print(old)? == print(new)?)
+    }
+
     fn objects(&self, source: &Source, path: &str) -> Result<Vec<Object>> {
         if path.ends_with(SCHEMATIC) {
             return compare::schematic_objects(source, path, &self.cache);

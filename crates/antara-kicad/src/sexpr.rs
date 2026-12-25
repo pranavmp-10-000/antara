@@ -4,6 +4,7 @@
 //! every token, known or not, can be written back exactly.
 
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use antara_core::{Error, Result};
 
@@ -146,6 +147,23 @@ impl<'a> Document<'a> {
         self.top.iter().map(|raw| Node { src: self.src, raw })
     }
 
+    /// A number that is the same for two files with the same words in any
+    /// order, apart from the lists in `skip`.
+    pub fn fingerprint(&self, skip: &[&str]) -> u64 {
+        fn add(node: Node, skip: &[&str], sum: &mut u64) {
+            if !node.is_list() {
+                let mut hasher = DefaultHasher::new();
+                node.text().hash(&mut hasher);
+                *sum = sum.wrapping_add(hasher.finish());
+            } else if !skip.contains(&node.name()) {
+                node.items().for_each(|n| add(n, skip, sum));
+            }
+        }
+        let mut sum = 0;
+        self.items().for_each(|n| add(n, skip, &mut sum));
+        sum
+    }
+
     /// Writes the document from its tree. Fails if anything but white space
     /// and comments lies between the items, which would mean that the tree is
     /// incomplete.
@@ -269,7 +287,7 @@ impl<'a> Node<'a> {
     pub fn flag(self, name: &str) -> bool {
         self.items().skip(1).any(|n| {
             (!n.is_list() && n.source() == name)
-                || (n.is(name) && !matches!(&*n.arg(1), "no" | "false"))
+                || (n.is(name) && !matches!(&*n.arg(1), "no" | "none" | "false"))
         })
     }
 }

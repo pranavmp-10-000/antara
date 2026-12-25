@@ -91,7 +91,10 @@ fn board(path: &str, old: &Board, new: &Board, out: &mut Vec<Record>) {
     let mirrored = |r: &Record| {
         let field = r.field.as_deref().unwrap_or_default();
         flipped.contains(r.object.as_str())
-            && matches!(field, "pads" | "copper drawings" | "texts and graphics")
+            && matches!(
+                field,
+                "pads" | "copper drawings" | "mask and paste drawings" | "texts and graphics"
+            )
     };
     // A newer KiCad adds settings with their defaults and moves others to the
     // project file. That is the format, not the design.

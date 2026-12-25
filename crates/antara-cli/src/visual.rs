@@ -340,6 +340,36 @@ fn designs(
     Ok(out)
 }
 
+/// Marks a directory that `--visual` may write to again.
+const MARKER: &str = ".antara-visual";
+/// What it writes there.
+const PAGE: &str = "index.html";
+const IMAGES: &str = "images";
+
+/// Prepares a directory for the images: a new or empty one, or one that holds
+/// earlier images, which go. Never touches anything else.
+fn claim(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(io(dir))?;
+    let marker = dir.join(MARKER);
+    if !marker.exists() {
+        if std::fs::read_dir(dir).map_err(io(dir))?.next().is_some() {
+            let dir = dir.display();
+            return Err(Error::Refused(format!(
+                "{dir} has other files in it; use a new directory"
+            )));
+        }
+        return std::fs::write(&marker, "").map_err(io(&marker));
+    }
+    let (page, images) = (dir.join(PAGE), dir.join(IMAGES));
+    if page.exists() {
+        std::fs::remove_file(&page).map_err(io(&page))?;
+    }
+    if images.exists() {
+        std::fs::remove_dir_all(&images).map_err(io(&images))?;
+    }
+    Ok(())
+}
+
 /// Draws what differs into `out` and returns what to print.
 pub fn diff(
     repo: &Repo,
@@ -355,17 +385,11 @@ pub fn diff(
     }
     let mine = repo.root().join(REPO_DIR).join("visual");
     let work = mine.join("work");
-    // Only our own directory is ever emptied, not one the user named.
-    for dir in [out.is_none().then_some(&mine), Some(&work)]
-        .into_iter()
-        .flatten()
-    {
-        if dir.exists() {
-            std::fs::remove_dir_all(dir).map_err(io(dir))?;
-        }
+    let out = out.unwrap_or_else(|| mine.clone());
+    claim(&out)?;
+    if work.exists() {
+        std::fs::remove_dir_all(&work).map_err(io(&work))?;
     }
-    let out = out.unwrap_or(mine);
-    std::fs::create_dir_all(&out).map_err(io(&out))?;
     std::fs::create_dir_all(&work).map_err(io(&work))?;
     let result = draw_all(repo, old, new, &designs, &work, &out, title);
     let _ = std::fs::remove_dir_all(&work);
@@ -447,7 +471,7 @@ fn draw_all(
             write_pair(design, &pair, out, &mut page, &mut text)?;
         }
     }
-    let index = out.join("index.html");
+    let index = out.join(PAGE);
     std::fs::write(&index, page).map_err(io(&index))?;
     if count == 0 {
         text.push_str("  no visible difference\n");
@@ -464,7 +488,7 @@ fn write_pair(
     page: &mut String,
     text: &mut String,
 ) -> Result<()> {
-    let dir = out.join(design);
+    let dir = out.join(IMAGES).join(design);
     std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let _ = writeln!(page, "<h2>{} {}</h2>", escape(design), escape(&pair.name));
     let mut save = |kind: &str, svg: Option<&str>| -> Result<Option<String>> {
@@ -473,7 +497,7 @@ fn write_pair(
         let path = dir.join(&file);
         std::fs::write(&path, svg).map_err(io(&path))?;
         let _ = writeln!(text, "  {}", line(&path.display().to_string()));
-        Ok(Some(link(&format!("{design}/{file}"))))
+        Ok(Some(link(&format!("{IMAGES}/{design}/{file}"))))
     };
     let both = overlay(pair.old.as_deref(), pair.new.as_deref());
     let both = save("overlay", both.as_deref())?;

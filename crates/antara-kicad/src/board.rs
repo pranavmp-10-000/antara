@@ -91,17 +91,20 @@ fn layers(node: Node) -> Vec<String> {
     names
 }
 
-/// Describes a drawing in the same words for every KiCad version.
-fn drawing(node: Node) -> String {
+/// Describes a drawing in the same words for every KiCad version. `net` is the
+/// net it belongs to if it is copper.
+fn drawing(node: Node, net: &str) -> String {
     let stroke = node.get("stroke").unwrap_or(node);
     let width = stroke.get("width").map_or(0, |w| w.nm(1));
     let filled = node
         .value("fill")
         .is_some_and(|f| !matches!(&*f, "no" | "none"));
-    let mut out = format!("{} {width} {filled} ", layers(node).join(" "));
+    let mut out = format!("{} {width} {filled} {net} ", layers(node).join(" "));
     match geometry::shape(node) {
         // Its ends and length: how a curve is stored has changed.
         Some(shape) => out.push_str(&shape.describe()),
+        // Text boxes, tables, images, dimensions: whatever is there.
+        None if !node.name().ends_with("_text") => canonical(node, &mut out),
         None => {
             let name = node.name();
             out.push_str(name.split_once('_').map_or(name, |n| n.1));
@@ -110,13 +113,21 @@ fn drawing(node: Node) -> String {
                     "" => out.push_str(&item.text()),
                     // A rotation of 0 may be left out.
                     "at" => out.push_str(&format!("{:?} {}", point(Some(item)), angle(Some(item)))),
-                    "pts" | "size" | "scale" => canonical(item, &mut out),
+
                     "effects" => {
                         let font = item.get("font");
-                        for part in ["size", "thickness"] {
+                        for part in ["face", "size", "thickness", "line_spacing"] {
                             if let Some(part) = font.and_then(|f| f.get(part)) {
                                 canonical(part, &mut out);
                             }
+                        }
+                        for style in ["bold", "italic"] {
+                            if font.is_some_and(|f| f.flag(style)) {
+                                out.push_str(style);
+                            }
+                        }
+                        if let Some(justify) = item.get("justify") {
+                            canonical(justify, &mut out);
                         }
                     }
                     _ => continue,
@@ -205,7 +216,7 @@ impl Board {
         for node in root.items().skip(1) {
             match node.name() {
                 "footprint" | "module" => {
-                    let footprint = footprint(node);
+                    let footprint = footprint(node, &names);
                     for pad in node.all("pad") {
                         let net = names.of(pad);
                         let number = pad.arg(1).into_owned();
@@ -279,14 +290,19 @@ impl Board {
                     });
                 }
                 _ => {
-                    let layer = node.value("layer").unwrap_or_default();
-                    if layer == "Edge.Cuts"
+                    let layers = layers(node);
+                    if layers.iter().any(|l| l == "Edge.Cuts")
                         && let Some(shape) = geometry::shape(node)
                     {
                         outline.push(shape);
                     }
-                    let group = graphic_group(&layer);
-                    let hash = hash(&drawing(node));
+                    let group = match node.name() {
+                        name if name.starts_with("gr_") || DRAWN.contains(&name) => {
+                            graphic_group(&layers)
+                        }
+                        _ => "unknown items",
+                    };
+                    let hash = hash(&drawing(node, &names.of(node)));
                     board.graphics.push(Graphic {
                         group: group.into(),
                         hash,
@@ -351,14 +367,23 @@ const TEARDROPS: &str = "teardrops";
 /// Name of the group for tuning patterns and other editor aids.
 pub const GROUPS: &str = "groups";
 
+/// Drawings whose name does not start with `gr_`.
+const DRAWN: &[&str] = &["barcode", "dimension", "image", "point", "table", "target"];
+
 /// What to call drawings on a layer. The outline is compared by its shape as
 /// well, but an unclosed one has none.
-fn graphic_group(layer: &str) -> &'static str {
-    match layer {
-        "Edge.Cuts" => "outline drawings",
-        l if l.ends_with(".Cu") => "drawings on copper",
-        l if l.ends_with(".Mask") || l.ends_with(".Paste") => "drawings on mask and paste",
-        _ => "texts and graphics",
+fn graphic_group(layers: &[String]) -> &'static str {
+    let on = |ends: &[&str]| {
+        layers
+            .iter()
+            .any(|l| ends.iter().any(|end| l.ends_with(end)))
+    };
+    match () {
+        () if on(&["Edge.Cuts"]) => "outline drawings",
+        // Copper can have its opening in the solder mask with it.
+        () if on(&[".Cu"]) => "drawings on copper",
+        () if on(&[".Mask", ".Paste"]) => "drawings on mask and paste",
+        () => "texts and graphics",
     }
 }
 
@@ -397,9 +422,7 @@ impl Route {
             let kind = node.arg(1);
             let mut piece = format!("via {at:?} {size} {drill} {layers} {kind}");
             for item in node.items().filter(|i| VIA.contains(&i.name())) {
-                if !is_off(item) {
-                    canonical(item, &mut piece);
-                }
+                add_setting(item, &mut piece);
             }
             piece
         } else {
@@ -419,7 +442,7 @@ impl Route {
     }
 }
 
-fn footprint(node: Node) -> Object {
+fn footprint(node: Node, names: &Nets) -> Object {
     let at = node.get("at");
     let rotation = angle(at);
     let library = node.arg(1).into_owned();
@@ -504,6 +527,7 @@ fn footprint(node: Node) -> Object {
     }
     let mut looks: Vec<String> = Vec::new();
     let mut copper: Vec<String> = Vec::new();
+    let mut openings: Vec<String> = Vec::new();
     for item in node.items().skip(2) {
         let name = item.name();
         if name == "property" {
@@ -514,11 +538,14 @@ fn footprint(node: Node) -> Object {
                 .for_each(|n| canonical(n, &mut look));
             looks.push(look);
         } else if name.starts_with("fp_") {
-            let layer = item.value("layer").unwrap_or_default();
-            let on_copper = layer.ends_with(".Cu") || layer == "Edge.Cuts";
-            if on_copper { &mut copper } else { &mut looks }.push(drawing(item));
+            let drawing = drawing(item, &names.of(item));
+            match graphic_group(&layers(item)) {
+                "outline drawings" | "drawings on copper" => copper.push(drawing),
+                "drawings on mask and paste" => openings.push(drawing),
+                _ => looks.push(drawing),
+            }
         } else if name == "zone" {
-            copper.push(canonical_text(item));
+            copper.push(own_zone(item, (x, y), rotation));
         }
     }
     let mut join = |name: &str, class, mut parts: Vec<String>| {
@@ -529,6 +556,7 @@ fn footprint(node: Node) -> Object {
     };
     join("texts and graphics", Class::Cosmetic, looks);
     join("copper drawings", Class::Functional, copper);
+    join("mask and paste drawings", Class::Functional, openings);
     join(
         "3D model",
         Class::Cosmetic,
@@ -573,6 +601,37 @@ fn footprint(node: Node) -> Object {
     }
 }
 
+/// Describes a zone inside a footprint. KiCad stores its corners as positions
+/// on the board, so turn them back to where they are in the footprint.
+fn own_zone(node: Node, at: Point, rotation: i64) -> String {
+    let (sin, cos) = (rotation as f64 / 1000.0).to_radians().sin_cos();
+    let back = |p: Point| {
+        let (x, y) = ((p.0 - at.0) as f64, (p.1 - at.1) as f64);
+        (
+            (x * cos - y * sin).round() as i64,
+            (x * sin + y * cos).round() as i64,
+        )
+    };
+    let mut out = layers(node).join(" ");
+    for contour in contours(node) {
+        out.push_str(&Shape::closed(contour.into_iter().map(back).collect()).describe());
+    }
+    for item in node.items().skip(1) {
+        if ["keepout", "connect_pads", "min_thickness", "priority"].contains(&item.name()) {
+            canonical(item, &mut out);
+        }
+    }
+    out
+}
+
+/// The outline of a zone, then its cut-outs.
+fn contours(zone: Node) -> Vec<Vec<Point>> {
+    zone.all("polygon")
+        .filter_map(|p| p.get("pts"))
+        .map(geometry::points)
+        .collect()
+}
+
 /// Settings of a footprint that apply to all its pads.
 const OVERRIDES: &[&str] = &[
     "clearance",
@@ -595,15 +654,43 @@ const VIA: &[&str] = &[
     "filling",
     "remove_unused_layers",
     "keep_end_layers",
+    "padstack",
+    "backdrill",
+    "tertiary_drill",
+    "front_post_machining",
+    "back_post_machining",
 ];
 
 /// Whether a setting says no more than leaving it out would, such as
 /// `(tenting (front none) (back none))`.
 fn is_off(node: Node) -> bool {
-    node.items().skip(1).all(|n| match n.is_list() {
-        true => is_off(n),
-        false => matches!(n.source(), "no" | "none"),
-    })
+    // Standing alone, a name means yes.
+    node.items().count() > 1
+        && node.items().skip(1).all(|n| match n.is_list() {
+            true => is_off(n),
+            false => matches!(n.source(), "no" | "none"),
+        })
+}
+
+/// The sides of the board that a setting such as `tenting` is on for. KiCad 9
+/// writes `(tenting front back)`, KiCad 10 `(tenting (front yes) (back yes))`.
+fn sides(node: Node) -> Option<String> {
+    let sided = matches!(node.name(), "tenting" | "covering" | "plugging");
+    let on = ["front", "back"].into_iter().filter(|side| node.flag(side));
+    sided.then(|| on.collect::<Vec<_>>().join(" and "))
+}
+
+/// Adds a setting unless it is off, in the same words with and without `yes`.
+fn add_setting(node: Node, out: &mut String) {
+    if node.items().count() == 1 {
+        out.push_str(&format!("({} yes )", node.name()));
+    } else if let Some(sides) = sides(node) {
+        if !sides.is_empty() {
+            out.push_str(&format!("({} {sides} )", node.name()));
+        }
+    } else if !is_off(node) {
+        canonical(node, out);
+    }
 }
 
 /// The shapes and positions of all pads, relative to the footprint.
@@ -624,6 +711,17 @@ fn pads(footprint: Node, rotation: i64) -> Field {
         "thermal_width",
         "thermal_bridge_width",
         "thermal_gap",
+        "thermal_bridge_angle",
+        "options",
+        "property",
+        "padstack",
+        "tenting",
+        "backdrill",
+        "tertiary_drill",
+        "front_post_machining",
+        "back_post_machining",
+        "remove_unused_layers",
+        "keep_end_layers",
     ];
     let mut all: Vec<String> = Vec::new();
     for pad in footprint.all("pad") {
@@ -631,13 +729,19 @@ fn pads(footprint: Node, rotation: i64) -> Field {
         // The file has the rotation on the board, not in the footprint.
         let turn = (angle(at) - rotation).rem_euclid(360_000);
         let (number, kind, shape) = (pad.arg(1), pad.arg(2), pad.arg(3));
-        let layers = layers(pad).join(" ");
-        let mut out = format!("{number} {kind} {shape} {:?} {turn} {layers}", point(at));
-        if pad.flag("remove_unused_layers") {
-            out.push_str(" only used layers");
+        let mut layers = layers(pad);
+        if kind == "np_thru_hole" {
+            // A hole without copper; KiCad 10 writes this one differently.
+            for layer in layers.iter_mut().filter(|l| *l == "F&B.Cu") {
+                *layer = "*.Cu".into();
+            }
+            layers.sort();
         }
+        let layers = layers.join(" ");
+        let mut out = format!("{number} {kind} {shape} {:?} {turn} {layers}", point(at));
+
         for item in pad.items().filter(|i| SHAPE.contains(&i.name())) {
-            canonical(item, &mut out);
+            add_setting(item, &mut out);
         }
         all.push(out);
     }
@@ -651,23 +755,19 @@ fn zone(node: Node, names: &Nets) -> Object {
         _ => names.of(node),
     };
     let layers = layers(node);
-    let outline = node.get("polygon").and_then(|p| p.get("pts"));
-    let outline = outline.map(geometry::points).unwrap_or_default();
-    let ((left, top), size) = geometry::bounds(&outline);
+    let contours = contours(node);
+    let (left, top) = geometry::bounds(contours.first().map_or(&[], Vec::as_slice)).0;
+    let shapes: Vec<Shape> = contours.iter().cloned().map(Shape::closed).collect();
+    let (area, size) = geometry::outline(&shapes);
     let length = |n: Option<Node>| Field::Length(n.map_or(0, |n| n.nm(1)));
     let functional = |field| (Class::Functional, field);
     let mut fields = BTreeMap::from([
         ("layers".to_owned(), functional(Field::List(layers.clone()))),
-        (
-            "area".into(),
-            functional(Field::Area(geometry::square_micrometres(geometry::area(
-                &outline,
-            )))),
-        ),
+        ("area".into(), functional(Field::Area(area))),
         ("size".into(), functional(Field::Point(size.0, size.1))),
         (
             "outline".into(),
-            functional(digest(&format!("{outline:?}"))),
+            functional(digest(&format!("{contours:?}"))),
         ),
     ]);
     if let Some(keepout) = node.get("keepout") {
@@ -727,7 +827,11 @@ fn zone(node: Node, names: &Nets) -> Object {
                 "smoothing" => item.arg(1) != "none",
                 // Mode 0, to remove all islands, is the default.
                 "island_removal_mode" => item.arg(1) != "0",
-                "radius" | "island_area_min" => true,
+                // The size only counts for the mode that removes small islands.
+                "island_area_min" => {
+                    fill.is_some_and(|f| f.value("island_removal_mode").is_some_and(|m| m == "2"))
+                }
+                "radius" => true,
                 _ => name.starts_with("hatch") && hatched,
             };
             if shown {
@@ -772,10 +876,7 @@ fn zone(node: Node, names: &Nets) -> Object {
         } else {
             vec![format!("net:{net}")]
         },
-        summary: Some(format!(
-            "{:.1} mm²",
-            geometry::square_micrometres(geometry::area(&outline)) as f64 / 1e6
-        )),
+        summary: Some(format!("{:.1} mm²", area as f64 / 1e6)),
     }
 }
 
@@ -834,7 +935,11 @@ fn setup(node: Node, fields: &mut BTreeMap<String, (Class, Field)>) {
                 // Such as the clearance of the solder mask.
                 let field = match item.items().nth(1).map(|v| v.source().parse::<f64>()) {
                     Some(Ok(_)) if item.items().count() == 2 => Field::Length(item.nm(1)),
-                    _ => text(&canonical_text(item)),
+                    _ => match sides(item) {
+                        Some(sides) if sides.is_empty() => text("none"),
+                        Some(sides) => text(&sides),
+                        None => text(&canonical_text(item)),
+                    },
                 };
                 fields.insert(name.replace('_', " "), (Class::Functional, field));
             }

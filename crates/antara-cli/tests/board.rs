@@ -436,18 +436,29 @@ fn visual_diff_writes_images() {
         "{out}"
     );
     let read = |name: &str| String::from_utf8(s.read(&format!(".antara/visual/{name}"))).unwrap();
-    let overlay = read("b.kicad_pcb/F_Cu.overlay.svg");
+    let overlay = read("images/b.kicad_pcb/F_Cu.overlay.svg");
     assert!(overlay.contains("at 10 10") && overlay.contains("at 12 10"));
     assert!(
         overlay.contains("viewBox=\"-3.0000 -3.0000 56.0000 36.0000\""),
         "cropped to the board"
     );
-    assert!(read("index.html").contains("b.kicad_pcb/F_Cu.before.svg"));
+    assert!(read("index.html").contains("images/b.kicad_pcb/F_Cu.before.svg"));
     assert!(!s.exists(".antara/visual/work"));
-    // A directory of the user keeps what is in it.
-    s.write("images/mine.txt", "x");
-    run(&["diff", "--visual", "--out", "images"]);
-    assert!(s.exists("images/mine.txt") && s.exists("images/index.html"));
+    // A directory with anything else in it is left alone.
+    s.write("docs/index.html", "mine");
+    let mut taken = s.command(&["diff", "--visual", "--out", "docs"]);
+    let out = taken.env("ANTARA_KICAD_CLI", &kicad).output().unwrap();
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("has other files in it")
+    );
+    assert_eq!(s.read("docs/index.html"), b"mine");
+    // Old images go when it is used again.
+    run(&["diff", "--visual", "--out", "new"]);
+    s.write("new/images/old.svg", "x");
+    run(&["diff", "--visual", "--out", "new"]);
+    assert!(s.exists("new/index.html") && !s.exists("new/images/old.svg"));
 
     let mut missing = s.command(&["diff", "--visual"]);
     let out = missing
@@ -624,4 +635,206 @@ fn the_order_of_custom_rules_matters() {
         format!("(version 1)\n{}{}{}", rule("a"), rule("c"), rule("b")),
     );
     assert!(!s.ok(&["diff"]).contains("order"));
+}
+
+/// Diffs the plain board against one with `more` at the end, or `old` with
+/// `new` in that place.
+fn extra(old: &'static str, new: &'static str) -> String {
+    let s = Sandbox::new();
+    let with = |extra| Board { extra, ..board() }.text();
+    s.write("b.kicad_pcb", with(old));
+    s.commit("first");
+    s.write("b.kicad_pcb", with(new));
+    s.ok(&["diff", "--agent"])
+}
+
+#[test]
+fn details_of_copper_are_compared() {
+    // A cut-out in a plane.
+    let s = repo();
+    let hole = "(xy 0 10))) (polygon (pts (xy 1 1) (xy 2 1) (xy 2 2) (xy 1 2)))";
+    s.write(
+        "b.kicad_pcb",
+        board().text().replacen("(xy 0 10)))", hole, 1),
+    );
+    let found = s.ok(&["diff", "--agent"]);
+    assert!(
+        found.contains("~ zone \"GND on B.Cu\" area 50 > 49"),
+        "{found}"
+    );
+
+    let found = extra(
+        "(gr_poly (pts (xy 1 1) (xy 2 1) (xy 2 2)) (layer \"F.Cu\") (net 1) (uuid \"g\"))",
+        "(gr_poly (pts (xy 1 1) (xy 2 1) (xy 2 2)) (layer \"F.Cu\") (net 2) (uuid \"g\"))",
+    );
+    assert!(
+        found.contains("~ drawing \"drawings on copper\" 1"),
+        "{found}"
+    );
+    let found = extra(
+        "",
+        "(gr_line (start 1 1) (end 2 2) (layers \"F.Cu\" \"F.Mask\") (uuid \"g\"))",
+    );
+    assert!(
+        found.contains("~ drawing \"drawings on copper\" 1"),
+        "{found}"
+    );
+    let found = extra(
+        "(gr_text_box \"a\" (start 1 1) (end 5 5) (layer \"F.SilkS\") (uuid \"g\"))",
+        "(gr_text_box \"a\" (start 2 1) (end 6 5) (layer \"F.SilkS\") (uuid \"g\"))",
+    );
+    assert!(
+        found.contains("\"texts and graphics\"") || found.contains(" cosmetic=1 "),
+        "{found}"
+    );
+
+    const VIA: &str = "(via (at 5 5) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1))";
+    let found = extra(
+        VIA,
+        "(via (at 5 5) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1) \
+         (remove_unused_layers))",
+    );
+    assert!(found.contains("~ routing GND pieces -1 +1"), "{found}");
+    let found = extra(
+        VIA,
+        "(via (at 5 5) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1) \
+         (padstack (mode front_inner_back) (layer \"Inner\" (size 0.5))))",
+    );
+    assert!(found.contains("~ routing GND pieces -1 +1"), "{found}");
+}
+
+/// KiCad stores the corners of such a zone as positions on the board.
+#[test]
+fn a_zone_in_a_footprint_moves_with_it() {
+    let text = |x: f64, turn: i32, corners: &str| {
+        let mut b = board();
+        (b.parts[0].2, b.parts[0].4) = (x, turn);
+        let zone = format!(
+            "(zone (layer \"F.Cu\") (uuid \"k\") (keepout (tracks not_allowed)) \
+             (polygon (pts {corners})))\n(property \"Reference\" \"J1\""
+        );
+        b.text()
+            .replacen("(property \"Reference\" \"J1\"", &zone, 1)
+    };
+    let s = Sandbox::new();
+    s.write(
+        "b.kicad_pcb",
+        text(10.0, 0, "(xy 10 10) (xy 12 10) (xy 12 11)"),
+    );
+    s.commit("first");
+    // Moved by 2 mm, and turned by 90 degrees against the clock.
+    s.write(
+        "b.kicad_pcb",
+        text(12.0, 90, "(xy 12 10) (xy 12 8) (xy 13 8)"),
+    );
+    let found = s.ok(&["diff", "--agent"]);
+    assert!(found.contains(" functional=0 placement=2 "), "{found}");
+    s.write(
+        "b.kicad_pcb",
+        text(10.0, 0, "(xy 10 10) (xy 12 10) (xy 12 12)"),
+    );
+    assert!(
+        s.ok(&["diff", "--agent"])
+            .contains("~ J1 \"copper drawings\"")
+    );
+}
+
+/// "No design change" must only be said when it is true.
+#[test]
+fn unknown_changes_are_not_called_formatting() {
+    let found = extra("", "(future_copper (strength 9))");
+    assert!(
+        !found.contains("formatting") && !found.contains("functional=0 "),
+        "{found}"
+    );
+    let s = repo();
+    let text = board().text();
+    let (first, second) = ("(uuid \"id-j1\")", "(uuid \"id-j1\") (future 1)");
+    s.write("b.kicad_pcb", text.replacen(first, second, 1));
+    let diff = s.ok(&["diff"]);
+    assert!(diff.contains("cannot explain"), "{diff}");
+    s.write("b.kicad_pcb", text.replace(' ', "  "));
+    assert!(s.ok(&["diff", "--all"]).contains("without a design change"));
+}
+
+#[test]
+fn objects_that_share_a_name_keep_their_history() {
+    let zone = |id: &str, clearance: &str| {
+        format!(
+            "(zone (net 2) (net_name \"SIG\") (layer \"F.Cu\") (uuid \"{id}\") \
+             (connect_pads (clearance {clearance})) (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))))\n"
+        )
+    };
+    let with = |zones: String| {
+        let text = board().text();
+        format!("{}{zones})\n", text.strip_suffix(")\n").unwrap())
+    };
+    let s = Sandbox::new();
+    let commits = [
+        ("one", zone("z1", "0.1")),
+        ("edit", zone("z1", "0.2")),
+        ("two", zone("z1", "0.2") + &zone("z2", "0.2")),
+    ];
+    for (title, zones) in commits {
+        s.write("b.kicad_pcb", with(zones));
+        s.commit(title);
+    }
+    let log = s.ok(&["log", "--item", "SIG on F.Cu"]);
+    assert_eq!(titles(&log), ["two", "edit", "one"], "{log}");
+}
+
+#[test]
+fn history_of_a_board_that_was_damaged_from_the_start() {
+    let s = Sandbox::new();
+    s.write("b.kicad_pcb", "(kicad_pcb (");
+    s.commit("damaged");
+    s.write("b.kicad_pcb", board().text());
+    s.commit("repaired");
+    assert_eq!(titles(&s.ok(&["log", "--item", "J1"])), ["repaired"]);
+    assert!(
+        s.ok(&["blame", "b.kicad_pcb", "--item", "J1"])
+            .contains("  repaired")
+    );
+}
+
+/// New references reach the board later than the schematic.
+#[test]
+fn blame_of_a_board_net_ignores_the_schematic() {
+    let sch = |name: &str| {
+        format!(
+            "(kicad_sch (uuid \"r\") (symbol (lib_id \"x\") (uuid \"s\") \
+             (property \"Reference\" \"{name}\")))"
+        )
+    };
+    let s = Sandbox::new();
+    s.write("b.kicad_pcb", board().text());
+    s.write("b.kicad_sch", sch("R5"));
+    s.commit("first");
+    s.write("b.kicad_sch", sch("R1"));
+    s.commit("schematic only");
+    let mut b = board();
+    b.parts[0].2 = 11.0;
+    s.write("b.kicad_pcb", b.text());
+    s.commit("board");
+    let blame = s.ok(&["blame", "b.kicad_pcb", "--net", "SIG"]);
+    let pin = blame.lines().find(|l| l.contains("R1.2"));
+    assert!(pin.unwrap_or_default().ends_with("  first"), "{blame}");
+}
+
+#[test]
+fn spellings_of_the_same_setting() {
+    let via = |more: &'static str| -> &'static str {
+        let via = "(via (at 5 5) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1)";
+        format!("{via} {more})").leak()
+    };
+    for (a, b) in [
+        ("", "(tenting (front none) (back none))"),
+        ("(tenting front back)", "(tenting (front yes) (back yes))"),
+        ("(remove_unused_layers)", "(remove_unused_layers yes)"),
+    ] {
+        let found = extra(via(a), via(b));
+        assert!(!found.contains("routing"), "{a} {b}: {found}");
+    }
+    let found = extra(via(""), via("(tenting front)"));
+    assert!(found.contains("~ routing GND pieces -1 +1"), "{found}");
 }

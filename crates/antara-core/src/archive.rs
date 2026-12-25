@@ -87,8 +87,9 @@ struct Entry {
 /// Reads the directory at the end of an archive, or of its frame. In a frame
 /// it is not where the archive says, because the members before it are gone.
 ///
-/// Also returns by how many bytes the directory is off its place.
-fn directory(bytes: &[u8], is_frame: bool) -> Option<(Vec<Entry>, usize)> {
+/// Also returns by how many bytes the directory is off its place, and where it
+/// is.
+fn directory(bytes: &[u8], is_frame: bool) -> Option<(Vec<Entry>, usize, usize)> {
     const END: usize = 22;
     let last = bytes.len().checked_sub(END)?;
     let end = (last.saturating_sub(0xffff)..=last).rev().find(|at| {
@@ -102,6 +103,7 @@ fn directory(bytes: &[u8], is_frame: bool) -> Option<(Vec<Entry>, usize)> {
         false => place,
     };
     let off = place.checked_sub(at)?;
+    let found = at;
     let mut out = Vec::new();
     for _ in 0..count {
         if !bytes.get(at..)?.starts_with(b"PK\x01\x02") {
@@ -118,7 +120,7 @@ fn directory(bytes: &[u8], is_frame: bool) -> Option<(Vec<Entry>, usize)> {
         });
         at = name_end + u16_at(bytes, at + 30)? + u16_at(bytes, at + 32)?;
     }
-    Some((out, off))
+    Some((out, off, found))
 }
 
 /// Where the data of a member starts, if its header is at `header`.
@@ -159,7 +161,7 @@ fn stored_members(parts: &[Part], stored: &[u8]) -> Option<Vec<Member>> {
     let sum = |n: usize, p: &Part| n.checked_add(usize::try_from(p.size).ok()?);
     let frame_at = parts.iter().try_fold(0, sum)?;
     let frame = stored.get(frame_at..)?;
-    let (mut entries, off) = directory(frame, true)?;
+    let (mut entries, off, place) = directory(frame, true)?;
     entries.sort_by_key(|e| e.header);
     let mut parts = parts.iter().peekable();
     // Bytes of the archive that are not in the frame, the place in the frame
@@ -208,8 +210,10 @@ fn stored_members(parts: &[Part], stored: &[u8]) -> Option<Vec<Member>> {
             name: entry.name,
         });
     }
-    // Otherwise it is another directory than the one the archive names.
-    (parts.next().is_none() && off == gone).then_some(out)
+    // Otherwise it is another directory than the one the archive names. If a
+    // part were behind it, the end of the frame would not be that of the file,
+    // and another directory could look like the last one.
+    (parts.next().is_none() && off == gone && last <= place).then_some(out)
 }
 
 /// The content of a file; an archive can still be in pieces.
@@ -647,6 +651,58 @@ pub(crate) mod tests {
         let split = split(&both).unwrap();
         let (bytes, parts) = (split.pieces.concat(), split.parts);
         assert!(Content { bytes, parts }.archive().is_none());
+    }
+
+    /// With the data of the last member the first end record is valid, without
+    /// it the second.
+    #[test]
+    fn a_member_behind_the_directory_cannot_choose_another_one() {
+        let (a, b, c) = (text(300, 1), text(300, 2), text(300, 3));
+        let alone = |name: &str, raw: &[u8]| {
+            let whole = zip(&[(name, raw, 8, packed(raw, 6))]);
+            let at = u32_at(&whole, whole.len() - 6).unwrap();
+            let entry = whole[at..whole.len() - 22].to_vec();
+            (whole[..at].to_vec(), entry)
+        };
+        let ((one, d1), (two, d2), (three, d3)) = (alone("a", &a), alone("b", &b), alone("c", &c));
+        let size = d1.len() + d2.len() + d3.len();
+        let first = one.len() + two.len();
+        let second = first + size + 22;
+        let third = second + size + 22;
+        let entries = |names: [&[u8]; 2]| {
+            let mut out = Vec::new();
+            for (entry, at, name) in [
+                (&d1, 0, names[0]),
+                (&d2, one.len(), names[1]),
+                (&d3, third, b"c"),
+            ] {
+                let mut entry = entry.clone();
+                entry[42..46].copy_from_slice(&(at as u32).to_le_bytes());
+                entry[46..47].copy_from_slice(name);
+                out.extend(entry);
+            }
+            out
+        };
+        let end = |at: usize, comment: usize| {
+            let mut out = b"PK\x05\x06\0\0\0\0\x03\0\x03\0".to_vec();
+            out.extend((size as u32).to_le_bytes());
+            out.extend((at as u32).to_le_bytes());
+            out.extend((comment as u16).to_le_bytes());
+            out
+        };
+        let (hidden, header) = (packed(&c, 6).len(), three.len() - packed(&c, 6).len());
+        let file = [
+            one.clone(),
+            two.clone(),
+            entries([b"a", b"b"]),
+            end(first, size + 22 + three.len()),
+            entries([b"b", b"a"]),
+            end(second + hidden, header),
+            three,
+        ]
+        .concat();
+        assert!(Archive::open(&file).unwrap().read("a", 1 << 20).unwrap() == a);
+        assert_eq!(restore(&file).unwrap(), file);
     }
 
     #[test]

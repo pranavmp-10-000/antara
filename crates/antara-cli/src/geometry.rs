@@ -111,13 +111,15 @@ fn compare_all(
     let mut out = Vec::new();
     for path in designs {
         let (a, b) = (Source::new(repo, old), Source::new(repo, new));
+        let renamed = SolidCraft::renamed_bodies(&a, &b, path)?;
         let partial =
             SolidCraft::leaves_out_bodies(&a, path)? || SolidCraft::leaves_out_bodies(&b, path)?;
         let old = evaluate(&Source::new(repo, old), path, cache, work)?;
         let new = evaluate(&Source::new(repo, new), path, cache, work)?;
-        let file = |class| Record::new(Kind::Derived, class, path, "file", "file", path);
+        let file = |class| Record::new(Kind::Derived, class, path, "geometry", "geometry", path);
         match (old, new) {
-            (Ok(old), Ok(new)) => {
+            (Ok(mut old), Ok(new)) => {
+                old.rename_bodies(&renamed);
                 let found = compare(path, &old, &new);
                 let failed = old.failed().or(new.failed()).filter(|_| found.is_empty());
                 let why = match failed {
@@ -126,7 +128,7 @@ fn compare_all(
                     None => None,
                 };
                 if let Some(why) = why {
-                    let why = Field::Text(format!("geometry: {why}"));
+                    let why = Field::Text(why);
                     out.push(file(Class::Functional).with("not compared", None, Some(why)));
                 } else if found.is_empty() {
                     out.push(file(Class::Metadata).with(SAME, None, None));
@@ -139,7 +141,7 @@ fn compare_all(
                     .flatten()
                     .next()
                     .unwrap_or_default();
-                let why = Field::Text(format!("geometry: {why}"));
+                let why = Field::Text(why);
                 out.push(file(Class::Functional).with("not compared", None, Some(why)));
             }
         }

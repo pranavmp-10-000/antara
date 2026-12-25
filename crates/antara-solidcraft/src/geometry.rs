@@ -179,6 +179,17 @@ fn short(n: f64) -> String {
     number((n * 1e6).round() / 1e6)
 }
 
+impl Report {
+    /// Gives bodies their new names.
+    pub fn rename_bodies(&mut self, names: &BTreeMap<String, String>) {
+        for body in &mut self.bodies {
+            if let Some(name) = names.get(&body.name) {
+                body.name.clone_from(name);
+            }
+        }
+    }
+}
+
 /// What changed in the evaluated design.
 pub fn compare(path: &str, old: &Report, new: &Report) -> Vec<Record> {
     let before: Vec<Object> = old.bodies.iter().map(object).collect();

@@ -63,9 +63,9 @@ Store size in MB after packing, for designs that were edited and saved with `sol
 | | Designs | Reported as a design change |
 | --- | --- | --- |
 | Saved again by the same version | 674 | 0 |
-| First save, mostly from older versions | 676 | 35 |
+| First save, mostly from older versions | 676 | 40 |
 
-In the second row, 15 designs link to another file by a relative path, which changed because the copy was in another directory. In the others, SolidCraft rewrote a value when it upgraded the file, such as the direction of a fillet from `auto` to `swept`.
+In the second row, 15 designs link to another file by a relative path, which changed because the copy was in another directory. In the others, SolidCraft rewrote a value when it upgraded the file, such as the name of a body from `Body1` to `Body1 (2)`.
 
 ## Diffing boards
 

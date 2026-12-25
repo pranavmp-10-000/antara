@@ -172,6 +172,7 @@ pub fn label(r: &Record) -> String {
     let name = line(&r.name);
     match r.object_kind.as_str() {
         "symbol" | "part" | "footprint" | "drawing" | "page" | "design" | "board" => name,
+        "geometry" => "geometry".into(),
         "dimension" if !r.about.is_empty() => format!("dimension {name} of {}", line(&r.about[0])),
         kind => format!("{kind} {name}"),
     }

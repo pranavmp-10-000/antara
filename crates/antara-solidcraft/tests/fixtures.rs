@@ -195,7 +195,10 @@ fn no_value_can_change_unnoticed() {
                 "format",
                 "name_kept",
             ];
-            let builds = builds.iter().any(|b| path.starts_with(b))
+            // One that is the same but for its number was made again.
+            let number = path.matches('/').count() == 3 && path.ends_with("/id");
+            let builds = !number
+                && builds.iter().any(|b| path.starts_with(b))
                 && !aside.iter().any(|a| path.contains(a));
             if builds {
                 assert!(!important(&old, &new).is_empty(), "{name}{path}");
@@ -369,6 +372,116 @@ fn a_parameter_without_a_known_value_is_not_forgotten() {
     );
 }
 
+fn fillet(id: i64, radius: &str, edges: Value) -> Value {
+    json!({"id": id, "name": "Fillet1", "type": "fillet", "radius": radius, "edge_names": edges,
+        "suppressed": false})
+}
+
+#[test]
+fn a_feature_that_was_made_again_shows_what_is_different() {
+    let with = |at: usize, fillet: Value| {
+        edited(&load("base.sc"), |root| {
+            root["features"].as_array_mut().unwrap().insert(at, fillet);
+        })
+    };
+    let old = with(2, fillet(20, "2 mm", json!(["F2:a"])));
+    assert_eq!(
+        important(&load("base.sc"), &old),
+        ["add feature Fillet1: -: - > fillet, radius 2 mm, 1 edge"]
+    );
+    let again = |at, radius| with(at, fillet(21, radius, json!(["F2:a"])));
+    assert_eq!(
+        important(&old, &again(2, "3 mm")),
+        ["modify feature Fillet1: radius: 2 mm > 3 mm"]
+    );
+    // It goes to the end of the timeline.
+    assert_eq!(
+        important(&old, &again(7, "2 mm")),
+        [
+            "modify feature Fillet1: order: after Extrude1 > after Body Transfer"
+                .replace("Body Transfer", "BodyTransfer1")
+        ]
+    );
+    // It uses nothing any more.
+    let none = with(2, fillet(20, "3 mm", json!([])));
+    let records = compare("a.sc", Some(old.clone()), Some(none));
+    assert!(
+        records
+            .iter()
+            .all(|r| r.name != "Fillet1" || r.reads.is_empty())
+    );
+}
+
+#[test]
+fn a_body_with_another_name_is_the_same_body() {
+    let name = |document: &Document, body: &str| {
+        edited(document, |root| {
+            root["features"][1]["body_names"] = json!([body]);
+            root["materials"] = json!({ body: "Steel" });
+            root["features"][3]["participants"] = json!([body]);
+        })
+    };
+    let old = name(&load("base.sc"), "Body1");
+    assert_eq!(
+        important(&old, &name(&old, "Plate")),
+        ["rename body Plate: -: - > -"]
+    );
+    let new = edited(&name(&old, "Plate"), |root| {
+        root["materials"]["Plate"] = json!("Brass")
+    });
+    assert_eq!(important(&old, &new).len(), 2);
+    // Two that change places are not renamed: everything about them changed.
+    let two = |a: &str, b: &str| {
+        edited(&load("base.sc"), |root| {
+            root["features"][1]["body_names"] = json!([a]);
+            root["features"][4]["body_names"] = json!([b]);
+        })
+    };
+    let swapped = important(&two("A", "B"), &two("B", "A"));
+    assert_eq!(swapped.len(), 2, "{swapped:?}");
+    assert!(
+        swapped.iter().all(|l| l.contains("body_names")),
+        "{swapped:?}"
+    );
+}
+
+#[test]
+fn joints_and_placements_are_readable() {
+    let with = |angle: f64, x: f64| {
+        edited(&load("hinge-format-101.solidcraft"), |root| {
+            root["assembly"]["joints"][0]["values"] = json!([angle]);
+            root["occurrences"][0]["transform"][3][0] = json!(x);
+        })
+    };
+    let half = std::f64::consts::FRAC_PI_4;
+    let shown = important(&with(0.0, 1.1e-14), &with(half, 5.0));
+    assert!(
+        shown.contains(&"modify joint Hinge: values: 0° > 45°".to_owned()),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&"modify occurrence LeafA:1: position: (0, 0, 0) > (5, 0, 0)".to_owned()),
+        "{shown:?}"
+    );
+    // What is shown as 0 still counts.
+    assert_eq!(important(&with(0.0, 0.0), &with(0.0, 5e-10)).len(), 1);
+}
+
+#[test]
+fn large_numbers_and_keys_with_nul_count() {
+    let with = |n: u64, a: i64| {
+        edited(&load("base.sc"), |root| {
+            root["configs"] = json!({"n": n, "a": a, "a\0": a});
+        })
+    };
+    let big = 12_286_972_441_041_787_001;
+    assert_eq!(
+        important(&with(big, 1), &with(big + 1, 1)),
+        ["modify design a.sc: configs.n: 12286972441041787001 > 12286972441041787002"]
+    );
+    assert_eq!(important(&with(big, 1), &with(big, 2)).len(), 2);
+}
+
 /// Older versions named the features of a pattern, newer ones number them.
 #[test]
 fn a_name_and_the_number_it_stands_for_are_the_same() {
@@ -380,6 +493,13 @@ fn a_name_and_the_number_it_stands_for_are_the_same() {
     let by_name = with(json!(["Extrude1"]));
     assert!(important(&by_name, &with(json!([2]))).is_empty());
     assert_eq!(important(&by_name, &with(json!([4]))).len(), 1);
+    let renamed = edited(&with(json!([2])), |root| {
+        root["features"][1]["name"] = json!("Plate")
+    });
+    assert_eq!(
+        important(&by_name, &renamed),
+        ["rename feature Plate: -: - > -"]
+    );
 }
 
 #[test]

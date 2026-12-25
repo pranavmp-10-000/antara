@@ -189,11 +189,11 @@ fn geometry_is_measured_by_solidcraft() {
 
     s.write("a.sc", design("two"));
     let (out, _) = diff(&cli);
-    assert!(out.contains("no difference measured"), "{out}");
+    assert!(out.contains("geometry  no difference measured"), "{out}");
     s.write("a.sc", design("fails"));
     let (out, _) = diff(&cli);
     assert!(
-        out.contains("not compared: geometry: error: no kernel"),
+        out.contains("geometry  not compared: error: no kernel"),
         "{out}"
     );
     let (_, error) = diff("/nowhere/solidcraft-cli");

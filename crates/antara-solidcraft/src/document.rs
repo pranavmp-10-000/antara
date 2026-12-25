@@ -4,7 +4,7 @@
 //! them all: every key of the document becomes a field of some object, and the
 //! known ones only get a better name or class.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -69,12 +69,7 @@ const COSMETIC: &[&str] = &[
 ];
 
 /// Names that a feature gives, not what it does.
-const FEATURE_METADATA: &[&str] = &[
-    "body_names",
-    "name_kept_by",
-    "param_names",
-    "requested_body_names",
-];
+const FEATURE_METADATA: &[&str] = &["name_kept_by", "param_names", "requested_body_names"];
 
 /// What a file says, apart from caches.
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +226,49 @@ impl Document {
     /// Whether bodies of other designs were left out of the file.
     pub fn leaves_out_bodies(&self) -> bool {
         self.root.get("linked_bodies_left_out") == Some(&Value::Bool(true))
+    }
+
+    /// The names that each feature gave to its bodies.
+    fn body_names(&self) -> BTreeMap<String, Vec<&str>> {
+        fn names(f: &Map<String, Value>) -> Option<(String, Vec<&str>)> {
+            let list = f.get("body_names")?.as_array()?;
+            let names: Option<Vec<&str>> = list.iter().map(Value::as_str).collect();
+            Some((feature_id(f), names?))
+        }
+        let features = self.root.get("features").and_then(Value::as_array);
+        let features = features.into_iter().flatten().filter_map(Value::as_object);
+        features.filter_map(names).collect()
+    }
+
+    /// Bodies that have another name in `new`: a feature gives the new name
+    /// where it gave the old one, and neither is on both sides.
+    pub fn renamed_bodies(&self, new: &Document) -> BTreeMap<String, String> {
+        let (before, after) = (self.body_names(), new.body_names());
+        let olds: HashSet<&str> = before.values().flatten().copied().collect();
+        let news: HashSet<&str> = after.values().flatten().copied().collect();
+        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        let mut taken: BTreeMap<&str, &str> = BTreeMap::new();
+        for (id, a) in &before {
+            let Some(b) = after.get(id).filter(|b| b.len() == a.len()) else {
+                continue;
+            };
+            for (a, b) in a.iter().zip(b) {
+                let gone = !news.contains(a) && !olds.contains(b);
+                if a != b && gone && *taken.entry(b).or_insert(a) == *a && !out.contains_key(*a) {
+                    out.insert((*a).to_owned(), (*b).to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// Gives bodies their new names wherever the document speaks of them.
+    pub fn rename_bodies(&mut self, names: &BTreeMap<String, String>) {
+        if !names.is_empty() {
+            self.root
+                .iter_mut()
+                .for_each(|(key, value)| rename(key, value, names));
+        }
     }
 
     /// Takes over numbers from `other` that only differ by the noise of a
@@ -436,6 +474,30 @@ fn name_at(list: &[Value], at: &Value) -> Value {
     id.map_or_else(|| at.clone(), Value::String)
 }
 
+fn rename(key: &str, value: &mut Value, names: &BTreeMap<String, String>) {
+    match value {
+        // Names of other things.
+        Value::String(_) if ["expr", "id", "name", "param", "type"].contains(&key) => {}
+        Value::String(s) => {
+            if let Some(new) = names.get(s) {
+                s.clone_from(new);
+            }
+        }
+        Value::Array(list) => list.iter_mut().for_each(|v| rename(key, v, names)),
+        Value::Object(map) => {
+            for (old, new) in names {
+                if !map.contains_key(new)
+                    && let Some(value) = map.remove(old)
+                {
+                    map.insert(new.clone(), value);
+                }
+            }
+            map.iter_mut().for_each(|(k, v)| rename(k, v, names));
+        }
+        _ => {}
+    }
+}
+
 /// Finds names of parameters in expressions.
 fn params_in(
     key: &str,
@@ -478,8 +540,9 @@ pub struct Names {
     names: BTreeMap<(&'static str, String), String>,
     /// How many things of a kind have a name.
     count: BTreeMap<(&'static str, String), usize>,
-    /// Number of each feature by name; `None` if several have the name.
-    features: BTreeMap<String, Option<String>>,
+    /// Number of each feature by its name in the document that is being read;
+    /// `None` if several have the name.
+    features: RefCell<BTreeMap<String, Option<Value>>>,
     /// Bytes that paths of fields took so far.
     paths: Cell<usize>,
     /// Whether they reached the limit.
@@ -500,11 +563,7 @@ impl Names {
             for entry in document.list(list) {
                 let Some(id) = id_of(entry) else { continue };
                 let name = short(text(entry, "name"));
-                if let Entry::Vacant(place) = self.names.entry((kind, id.clone())) {
-                    if kind == "feature" {
-                        let entry = self.features.entry(name.clone());
-                        entry.and_modify(|e| *e = None).or_insert(Some(id));
-                    }
+                if let Entry::Vacant(place) = self.names.entry((kind, id)) {
                     *self.count.entry((kind, name.clone())).or_default() += 1;
                     place.insert(name);
                 }
@@ -532,12 +591,10 @@ impl Names {
     }
 
     /// The number of a feature that is given by number or by name.
-    fn feature_id(&self, value: &Value) -> String {
-        let Some(name) = value.as_str() else {
-            return value.to_string();
-        };
-        let id = self.features.get(name).cloned().flatten();
-        id.unwrap_or_else(|| value.to_string())
+    fn feature_id(&self, value: &Value) -> Value {
+        let features = self.features.borrow();
+        let id = value.as_str().and_then(|name| features.get(name)?.clone());
+        id.unwrap_or_else(|| value.clone())
     }
 
     /// Whether there is room for `n` more fields below a path.
@@ -564,7 +621,7 @@ type Fields = BTreeMap<String, (Class, Field)>;
 pub const EXACT: char = '\0';
 
 fn put(out: &mut Fields, path: &str, class: Class, field: Field, exact: Option<String>) {
-    let mut path = path.to_owned();
+    let mut path = path.replace(EXACT, "\\0");
     while out.contains_key(&path) {
         path.push('\'');
     }
@@ -630,6 +687,7 @@ fn flatten(path: &str, key: &str, value: &Value, class: Class, names: &Names, ou
         Value::Bool(b) => put(Field::Bool(*b)),
         Value::Number(n) => put(match n.as_i64() {
             Some(n) => Field::Int(n),
+            None if n.is_u64() => Field::Text(n.to_string()),
             None => Field::Text(n.as_f64().map_or_else(|| n.to_string(), number)),
         }),
         Value::String(s) if s.len() > MAX_TEXT => put(digest(value)),
@@ -697,7 +755,9 @@ fn placement(matrix: &Value) -> Option<(String, String)> {
         return None;
     }
     let show = |row: &[f64]| {
-        let all: Vec<String> = row[..3].iter().map(|n| number(*n)).collect();
+        // Rounding leaves values such as 6e-17 where 0 is meant.
+        let near = |n: &f64| number(if n.abs() < 1e-9 { 0.0 } else { *n });
+        let all: Vec<String> = row[..3].iter().map(near).collect();
         format!("({})", all.join(", "))
     };
     let turn = (rows[0][0] + rows[1][1] + rows[2][2] - 1.0) / 2.0;
@@ -878,13 +938,13 @@ fn feature(feature: &Map<String, Value>, names: &Names) -> Object {
             ("sketch", Value::Object(content)) => sketch(content, names, &mut out.fields),
             // Older versions named the features here.
             ("features", Value::Array(list)) => {
+                let ids: Vec<Value> = list.iter().map(|v| names.feature_id(v)).collect();
                 let name = |v: &Value| {
                     let name = names.get("feature", v);
                     name.unwrap_or_else(|| v.as_str().map_or(v.to_string(), short))
                 };
-                let list_ids = list.iter().map(|v| names.feature_id(v));
-                let list = Field::List(list.iter().map(name).collect());
-                let exact: Vec<String> = list_ids.collect();
+                let list = Field::List(ids.iter().map(name).collect());
+                let exact: Vec<String> = ids.iter().map(Value::to_string).collect();
                 let exact = Some(exact.join(" "));
                 put(&mut out.fields, key, Class::Functional, list, exact);
             }
@@ -903,10 +963,60 @@ fn feature(feature: &Map<String, Value>, names: &Names) -> Object {
     out.fields.entry("suppressed".into()).or_insert(absent);
     reads.remove(&out.id);
     out.reads = reads.into_iter().collect();
+    // One that was deleted and made again.
+    out.key = Some(format!("{what} {name}"));
     if kind == "feature" {
-        out.summary = Some(what.replace('_', " "));
+        out.summary = Some(size(&what.replace('_', " "), &out.fields));
     }
     out
+}
+
+/// Last words of the fields that say how large a feature is.
+const SIZES: &[&str] = &[
+    "angle",
+    "count",
+    "count1",
+    "count2",
+    "depth",
+    "diameter",
+    "distance",
+    "distance2",
+    "height",
+    "length",
+    "major",
+    "minor",
+    "pitch",
+    "radius",
+    "radius2",
+    "section_size",
+    "spacing",
+    "spacing1",
+    "spacing2",
+    "thickness",
+    "top_radius",
+    "turns",
+    "width",
+];
+
+/// The type of a feature and its main values: "fillet, radius 3 mm, 1 edge".
+fn size(what: &str, fields: &Fields) -> String {
+    let mut words = vec![short(what)];
+    for (path, (_, field)) in fields {
+        let last = path.rsplit('.').next().unwrap_or(path);
+        let value = match field {
+            Field::Text(text) if text.len() <= 40 => text.clone(),
+            Field::Int(n) => n.to_string(),
+            _ => continue,
+        };
+        if SIZES.contains(&last) && words.len() < 6 {
+            words.push(format!("{last} {value}"));
+        }
+    }
+    if let Some((_, Field::List(edges))) = fields.get("edge_names") {
+        let s = if edges.len() == 1 { "" } else { "s" };
+        words.push(format!("{} edge{s}", edges.len()));
+    }
+    words.join(", ")
 }
 
 /// A component, an occurrence, a joint or any other entry of a list.
@@ -938,14 +1048,71 @@ fn entry(
             let rows = value.as_array().map_or(&[][..], Vec::as_slice);
             let (axes, last) = rows.split_at(3);
             for (key, text, rows) in [("position", position, last), ("rotation", rotation, axes)] {
-                let exact = rounded(&Value::Array(rows.to_vec()));
+                let exact = Some(Value::Array(rows.to_vec()).to_string());
                 put(&mut out.fields, key, class, Field::Text(text), exact);
             }
+            continue;
+        }
+        if kind == "joint"
+            && let Some(text) = motion(text(entry, "kind"), key, value)
+        {
+            let exact = Some(value.to_string());
+            put(&mut out.fields, key, class, Field::Text(text), exact);
             continue;
         }
         flatten(key, key, value, class, names, &mut out.fields);
     }
     out
+}
+
+/// Values of a joint with their units. SolidCraft stores angles in radians.
+fn motion(kind: &str, key: &str, value: &Value) -> Option<String> {
+    let angle = |n: f64| format!("{}°", number(n.to_degrees()));
+    if key == "angle" {
+        return Some(angle(value.as_f64()?));
+    }
+    if !["values", "base_values", "limits"].contains(&key) {
+        return None;
+    }
+    // Whether each value is an angle, in SolidCraft's order.
+    let angles: &[bool] = match kind {
+        "rigid" => &[],
+        "revolute" => &[true],
+        "slider" => &[false],
+        "cylindrical" => &[true, false],
+        "pin_slot" => &[true, false],
+        "planar" => &[false, false, true],
+        "ball" => &[true, true, true],
+        "parallel" => &[false, false, false, true],
+        "perpendicular" | "angle" => &[false, false, false, true, true],
+        "point_on_plane" => &[false, false, true, true, true],
+        "point_on_line" => &[false, true, true, true],
+        "line_on_plane" => &[false, false, true, true],
+        _ => return None,
+    };
+    let list = value.as_array()?;
+    if list.len() != angles.len() {
+        return None;
+    }
+    let one = |n: f64, is_angle: bool| match is_angle {
+        true => angle(n),
+        false => format!("{} mm", number(n)),
+    };
+    let show = |(value, is_angle): (&Value, &bool)| match value {
+        Value::Null => Some("none".to_owned()),
+        Value::Array(limits) => {
+            let [from, to] = &limits[..] else { return None };
+            let (from, to) = (from.as_f64()?, to.as_f64()?);
+            Some(format!(
+                "{} to {}",
+                one(from, *is_angle),
+                one(to, *is_angle)
+            ))
+        }
+        _ => Some(one(value.as_f64()?, *is_angle)),
+    };
+    let all: Option<Vec<String>> = list.iter().zip(angles).map(show).collect();
+    Some(all?.join(", "))
 }
 
 /// Kinds of the lists whose entries are objects of their own.
@@ -976,6 +1143,13 @@ const DRAWING: &str = "technical drawing";
 /// Everything in a design. `file` is what the design itself is called.
 pub fn objects(document: &Document, file: &str, names: &Names) -> Vec<Object> {
     names.paths.set(0);
+    let mut own = BTreeMap::new();
+    for feature in document.list("features") {
+        let entry = own.entry(text(feature, "name").to_owned());
+        let id = feature.get("id").cloned();
+        entry.and_modify(|e| *e = None).or_insert(id);
+    }
+    names.features.replace(own);
     let mut out = Vec::new();
     let mut design = object("design".into(), "design", file, Class::Functional);
     out.extend(document.list("params").map(|p| param(p, names)));
@@ -1025,8 +1199,8 @@ pub fn objects(document: &Document, file: &str, names: &Names) -> Vec<Object> {
         } else {
             Class::Functional
         };
-        let field = (class, Field::Digest(hash.to_string()));
-        design.fields.insert(name.clone(), field);
+        let hash = Field::Digest(hash.to_string());
+        put(&mut design.fields, name, class, hash, None);
     }
     out.push(design);
     // Hostile files can use an ID twice; the matching needs them to be unique.

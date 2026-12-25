@@ -5,7 +5,7 @@ pub mod document;
 pub mod expr;
 pub mod geometry;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use antara_core::Result;
 use antara_core::change::{Class, Field, Kind, Record};
@@ -30,6 +30,18 @@ pub const UNKNOWN: &str = "depends on";
 pub struct SolidCraft;
 
 impl SolidCraft {
+    /// Old and new names of the bodies that were renamed.
+    pub fn renamed_bodies(
+        old: &Source,
+        new: &Source,
+        path: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        Ok(match (read(old, path)?, read(new, path)?) {
+            (Some(Ok(old)), Some(Ok(new))) => old.renamed_bodies(&new),
+            _ => BTreeMap::new(),
+        })
+    }
+
     /// Whether a design was saved without the bodies of the designs it links
     /// to.
     pub fn leaves_out_bodies(source: &Source, path: &str) -> Result<bool> {
@@ -52,7 +64,7 @@ fn file_name(path: &str) -> &str {
 
 impl Driver for SolidCraft {
     fn version(&self) -> u32 {
-        2
+        3
     }
 
     fn handles(&self, path: &str) -> bool {
@@ -98,8 +110,11 @@ impl Driver for SolidCraft {
 }
 
 /// Compares two versions of a design.
-pub fn compare(path: &str, old: Option<Document>, mut new: Option<Document>) -> Vec<Record> {
-    if let (Some(old), Some(new)) = (&old, &mut new) {
+pub fn compare(path: &str, mut old: Option<Document>, mut new: Option<Document>) -> Vec<Record> {
+    let mut bodies = BTreeMap::new();
+    if let (Some(old), Some(new)) = (&mut old, &mut new) {
+        bodies = old.renamed_bodies(new);
+        old.rename_bodies(&bodies);
         new.settle(old);
     }
     let mut names = Names::default();
@@ -119,9 +134,8 @@ pub fn compare(path: &str, old: Option<Document>, mut new: Option<Document>) -> 
     // Every record would repeat them; the first one of an object is enough.
     let mut reads: HashMap<String, Vec<String>> = HashMap::new();
     for object in before.iter_mut().chain(&mut after) {
-        if !object.reads.is_empty() {
-            reads.insert(object.id.clone(), std::mem::take(&mut object.reads));
-        }
+        // Those of the new side, even if there are none any more.
+        reads.insert(object.id.clone(), std::mem::take(&mut object.reads));
     }
     let matched = matching(&before, &after);
     let mut out = exact(records(path, &matched), &matched);
@@ -129,7 +143,11 @@ pub fn compare(path: &str, old: Option<Document>, mut new: Option<Document>) -> 
         if old.format() != new.format() {
             upgraded(&mut out);
         }
-        reordered(path, old, new, &after, &mut out);
+        let ids = matched.pairs.iter().filter(|p| p.old.id != p.new.id);
+        let ids = ids
+            .map(|p| (p.old.id.as_str(), p.new.id.as_str()))
+            .collect();
+        reordered(path, old, new, &ids, &after, &mut out);
         let changed = results(path, old, new, &after, &mut out);
         solved(old, new, &reads, &changed, &mut out);
     }
@@ -147,6 +165,20 @@ pub fn compare(path: &str, old: Option<Document>, mut new: Option<Document>) -> 
         if let Some(reads) = reads.remove(&record.object) {
             record.reads = reads;
         }
+    }
+    for (old, new) in bodies {
+        let id = |name: &str| format!("body:{name}");
+        let mut record = Record::new(
+            Kind::Rename,
+            Class::Functional,
+            path,
+            &id(&new),
+            "body",
+            &new,
+        );
+        record.old_object = Some(id(&old));
+        record.old_name = Some(old);
+        out.push(record);
     }
     out
 }
@@ -207,8 +239,21 @@ fn upgraded(records: &mut [Record]) {
 
 /// Finds features that moved in the timeline: those that are not part of the
 /// longest run of features that kept their order.
-fn reordered(path: &str, old: &Document, new: &Document, after: &[Object], out: &mut Vec<Record>) {
-    let (old, new) = (old.timeline(), new.timeline());
+fn reordered(
+    path: &str,
+    old: &Document,
+    new: &Document,
+    ids: &HashMap<&str, &str>,
+    after: &[Object],
+    out: &mut Vec<Record>,
+) {
+    let (mut old, new) = (old.timeline(), new.timeline());
+    // Features that were made again have another number.
+    for id in &mut old {
+        if let Some(new) = ids.get(id.as_str()) {
+            *id = (*new).to_owned();
+        }
+    }
     let place: HashMap<&String, usize> = old.iter().enumerate().map(|(n, id)| (id, n)).collect();
     let common: Vec<(&String, usize)> = new
         .iter()

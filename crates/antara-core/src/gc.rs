@@ -775,6 +775,19 @@ mod tests {
         s.store.gc_with(&Plan::default(), |_| true, &sizes).unwrap();
         let first = s.store.pack_files("pack").unwrap();
         assert!(first.len() >= 3, "{}", first.len());
+        // In the order in which they were written.
+        let mut written = first.clone();
+        written.sort_by_key(|p| fs::metadata(p).unwrap().modified().unwrap());
+        let mut before: HashSet<Hash> = HashSet::new();
+        for path in &written {
+            let pack = Pack::open(path).unwrap();
+            let bases = pack.bases(DELTA, &[RAW_FINAL, SLICE]).unwrap().unwrap();
+            before.extend(bases.keys());
+            assert!(
+                bases.values().flatten().all(|base| before.contains(base)),
+                "needs a later one"
+            );
+        }
         let new = s.store.put(Kind::Chunk, &text(999)).unwrap();
         s.store.gc_with(&Plan::default(), |_| true, &sizes).unwrap();
         let second = s.store.pack_files("pack").unwrap();

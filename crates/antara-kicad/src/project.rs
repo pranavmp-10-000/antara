@@ -1,23 +1,50 @@
 //! Finds the designs in a snapshot and loads them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use antara_core::driver::Source;
 use antara_core::model::natural;
 use antara_core::{Error, Hash, Result};
 
+use crate::board::Board;
 use crate::netlist::{Design, resolve};
 use crate::schematic::Sheet;
 
 /// Extension of schematic files.
 pub const SCHEMATIC: &str = ".kicad_sch";
 
-/// Parsed sheets by content, so that a file that is the same on both sides is
+/// Parsed files by content, so that a file that is the same on both sides is
 /// parsed once.
 #[derive(Default)]
 pub struct Cache {
-    sheets: HashMap<Hash, std::result::Result<Arc<Sheet>, String>>,
+    sheets: Mutex<HashMap<Hash, Parsed>>,
+    boards: Mutex<HashMap<Hash, Arc<Board>>>,
+}
+
+impl Cache {
+    pub(crate) fn board(&self, id: &Hash) -> Option<Arc<Board>> {
+        self.boards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    pub(crate) fn keep_board(&self, id: Hash, board: Arc<Board>) {
+        self.boards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, board);
+    }
+}
+
+/// What to tell the user about a file that does not parse.
+pub(crate) fn reason(error: Error) -> String {
+    match error {
+        Error::Corrupt(why) | Error::Invalid(why) => why,
+        other => other.to_string(),
+    }
 }
 
 /// The schematics of one snapshot.
@@ -32,7 +59,7 @@ pub struct Schematics {
 
 impl Schematics {
     /// Loads every schematic of a snapshot.
-    pub fn load(source: &Source, cache: &mut Cache) -> Result<Schematics> {
+    pub fn load(source: &Source, cache: &Cache) -> Result<Schematics> {
         let (mut sheets, mut failed) = (BTreeMap::new(), Vec::new());
         for path in source.paths().filter(|p| p.ends_with(SCHEMATIC)) {
             match parse(source, path, cache)? {
@@ -159,20 +186,18 @@ pub fn pairs<'a>(
 
 type Parsed = std::result::Result<Arc<Sheet>, String>;
 
-fn parse(source: &Source, path: &str, cache: &mut Cache) -> Result<Parsed> {
+fn parse(source: &Source, path: &str, cache: &Cache) -> Result<Parsed> {
     let Some(id) = source.id(path) else {
         return Ok(Err("missing".into()));
     };
-    if let Some(done) = cache.sheets.get(&id) {
+    let sheets = || cache.sheets.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(done) = sheets().get(&id) {
         return Ok(done.clone());
     }
     let parsed = match source.text(path)? {
         None => Err("not UTF-8 text".to_owned()),
-        Some(text) => Sheet::parse(&text).map(Arc::new).map_err(|e| match e {
-            Error::Corrupt(why) | Error::Invalid(why) => why,
-            other => other.to_string(),
-        }),
+        Some(text) => Sheet::parse(&text).map(Arc::new).map_err(reason),
     };
-    cache.sheets.insert(id, parsed.clone());
+    sheets().insert(id, parsed.clone());
     Ok(parsed)
 }

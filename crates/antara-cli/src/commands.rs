@@ -7,13 +7,15 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use antara_core::change::Class;
+use antara_core::history::{self, Trace};
 use antara_core::object::Commit;
 use antara_core::refs::Head;
 use antara_core::repo::Change;
 use antara_core::{Error, Hash, Repo, Result};
 
+use crate::render::{Format, Output};
 use crate::text::{clean, line, size, time};
-use crate::{Bom, Cli, Command, design, render};
+use crate::{Bom, Cli, Command, Index, design, render, trace};
 
 /// Number of packs above which `commit` recommends `gc`.
 const MANY_PACKS: usize = 100;
@@ -53,6 +55,13 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
             let title = title(&commit);
             let s = if files == 1 { "" } else { "s" };
             out = format!("[{at} {}] {title}\n{files} file{s} changed\n", hash.short());
+            // The commit is done; what fails now can be computed later.
+            if let Err(e) = history::records(&repo, &design::drivers(), &hash) {
+                eprintln!(
+                    "warning: could not index the commit: {}",
+                    line(&e.to_string())
+                );
+            }
             if repo.store.pack_count()? > MANY_PACKS {
                 out.push_str("Tip: run `antara gc` to save space and time\n");
             }
@@ -61,10 +70,36 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
             path,
             rev,
             max_count,
+            item,
+            net,
+            all,
+            output,
+        } if item.is_some() || net.is_some() => {
+            let path = path.map(|p| repo.relative(&cwd, &p)).transpose()?;
+            let trace = match (&item, &net) {
+                (_, Some(net)) => Trace::net(net),
+                (item, _) => Trace::item(item.as_deref().unwrap_or_default()),
+            };
+            let max = max_count.unwrap_or(usize::MAX);
+            let limits = trace::Limits { path, max, all };
+            out = trace::log(&repo, &rev, &limits, trace, &output)?;
+        }
+        Command::Blame(args) => out = trace::blame(&repo, &args, &paths)?,
+        Command::Index(Index::Rebuild) => {
+            let commits = history::rebuild(&repo, &design::drivers())?;
+            let s = if commits == 1 { "" } else { "s" };
+            out = format!("Indexed {commits} commit{s}\n");
+        }
+        Command::Log {
+            path,
+            rev,
+            max_count,
+            output,
+            ..
         } => {
             let path = path.map(|p| repo.relative(&cwd, &p)).transpose()?;
             let max = max_count.unwrap_or(usize::MAX);
-            log(&repo, &rev, path.as_deref(), max, &mut out)?;
+            out = log(&repo, &rev, path.as_deref(), max, &output)?;
         }
         Command::Show { rev, all } => {
             let hash = repo.resolve(&rev)?;
@@ -210,30 +245,50 @@ fn describe(hash: &Hash, commit: &Commit, out: &mut String) {
     }
 }
 
-fn log(repo: &Repo, rev: &str, path: Option<&str>, max: usize, out: &mut String) -> Result<()> {
-    let mut shown = 0;
+fn log(repo: &Repo, rev: &str, path: Option<&str>, max: usize, output: &Output) -> Result<String> {
+    let mut found = Vec::new();
     for (hash, commit) in repo.log(&repo.resolve(rev)?)? {
-        if shown == max {
+        if found.len() == max {
             break;
         }
-        if let Some(path) = path
-            && !repo.commit_touches(&commit, path)?
-        {
-            continue;
+        let touched = match path {
+            Some(path) => repo.commit_touches(&commit, path)?,
+            None => true,
+        };
+        if touched {
+            found.push((hash, commit));
         }
-        if shown > 0 {
-            out.push('\n');
-        }
-        describe(&hash, &commit, out);
-        shown += 1;
     }
-    if let (0, Some(path)) = (shown, path) {
+    if let (0, Some(path)) = (found.len(), path) {
         let hint = "to start from a branch or commit, use --rev";
         return Err(Error::NotFound(format!(
             "no commit changed {path:?} ({hint})"
         )));
     }
-    Ok(())
+    Ok(match output.format() {
+        Format::Human => {
+            let mut out = String::new();
+            for (n, (hash, commit)) in found.iter().enumerate() {
+                if n > 0 {
+                    out.push('\n');
+                }
+                describe(hash, commit, &mut out);
+            }
+            out
+        }
+        Format::Json => {
+            let commits = found.iter().map(|(h, c)| trace::json_commit(h, c));
+            render::json(serde_json::json!({ "commits": commits.collect::<Vec<_>>() }))
+        }
+        Format::Compact => {
+            let mut lines = vec![format!("log commits={}", found.len())];
+            lines.extend(found.iter().map(|(hash, commit)| {
+                let (day, name) = (trace::day(commit), render::word(&trace::name(commit)));
+                format!("{} {day} {name} {}", hash.short(), title(commit))
+            }));
+            output.limit(lines, 1)
+        }
+    })
 }
 
 fn status(repo: &Repo, out: &mut String) -> Result<()> {

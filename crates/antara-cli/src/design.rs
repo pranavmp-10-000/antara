@@ -20,10 +20,14 @@ use crate::text::line;
 /// Keeps parsed files for as long as the command runs.
 static KICAD: LazyLock<KiCad> = LazyLock::new(KiCad::default);
 
+/// Every format that Antara understands.
+pub fn drivers() -> [&'static dyn Driver; 1] {
+    [&*KICAD]
+}
+
 /// Compares two snapshots with every driver.
 pub fn compare(repo: &Repo, old: &Snapshot, new: &Snapshot) -> Result<Vec<Record>> {
-    let drivers: [&dyn Driver; 1] = [&*KICAD];
-    driver::compare(repo, &drivers, old, new)
+    driver::compare(repo, &drivers(), old, new)
 }
 
 /// The two states to compare.
@@ -81,6 +85,12 @@ pub struct DiffArgs {
     /// Compare lines of text, and sizes of binary files
     #[arg(long, conflicts_with_all = ["stat", "item", "net", "class", "json", "agent"])]
     raw: bool,
+    /// Draw before, after and overlay images with kicad-cli
+    #[arg(long, conflicts_with_all = ["raw", "stat", "item", "net", "class", "json", "agent"])]
+    visual: bool,
+    /// Directory for the images [default: .antara/visual]
+    #[arg(long, value_name = "DIR", requires = "visual")]
+    out: Option<PathBuf>,
     /// Only count the changes in each file
     #[arg(long, visible_alias = "summary")]
     stat: bool,
@@ -89,7 +99,7 @@ pub struct DiffArgs {
 }
 
 /// Turns typed paths into paths from the root.
-type Paths<'a> = &'a dyn Fn(&[PathBuf]) -> Result<Vec<String>>;
+pub type Paths<'a> = &'a dyn Fn(&[PathBuf]) -> Result<Vec<String>>;
 
 impl Range {
     /// The two snapshots and what to call them.
@@ -125,7 +135,8 @@ pub fn is_about(r: &Record, name: &str) -> bool {
 pub fn is_net(r: &Record, name: &str) -> bool {
     // A net of the root sheet is called `/SDA`, but people say `SDA`.
     let same = |net: &str| net == name || net.strip_prefix('/') == Some(name);
-    r.object_kind == "net" && (same(&r.name) || r.old_name.as_deref().is_some_and(same))
+    matches!(r.object_kind.as_str(), "net" | "routing")
+        && (same(&r.name) || r.old_name.as_deref().is_some_and(same))
 }
 
 impl Filter {
@@ -176,6 +187,9 @@ pub fn diff(repo: &Repo, args: &DiffArgs, paths: Paths) -> Result<String> {
         crate::raw::diff(repo, &old, &new, &files, &mut out)?;
         return Ok(out);
     }
+    if args.visual {
+        return crate::visual::diff(repo, &old, &new, &files, args.out.clone(), &title);
+    }
     let mut records = compare(repo, &old, &new)?;
     args.filter.apply(&mut records, &files);
     let shown = args.filter.shown();
@@ -213,9 +227,18 @@ pub fn diff(repo: &Repo, args: &DiffArgs, paths: Paths) -> Result<String> {
 /// The changes of a commit, for `antara show`.
 pub fn commit_records(repo: &Repo, rev: &str) -> Result<Vec<Record>> {
     let hash = repo.resolve(rev)?;
-    let commit = repo.store.commit(&hash)?;
-    let old = repo.snapshot_commit(commit.parents.first())?;
-    compare(repo, &old, &repo.snapshot_commit(Some(&hash))?)
+    antara_core::history::records(repo, &drivers(), &hash)
+}
+
+/// Root file of each schematic in a snapshot, with all its sheets.
+pub fn schematic_roots(repo: &Repo, snapshot: &Snapshot) -> Result<Vec<(String, Vec<String>)>> {
+    let all = KICAD.schematics(&Source::new(repo, snapshot))?;
+    let sheets = |d: antara_kicad::netlist::Design| d.sheets.into_keys().collect();
+    Ok(all
+        .designs
+        .into_iter()
+        .map(|(root, design)| (root, sheets(design)))
+        .collect())
 }
 
 /// The classes that are shown unless asked otherwise.

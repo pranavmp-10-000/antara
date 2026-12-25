@@ -10,6 +10,7 @@ pub mod driver;
 mod error;
 pub mod fsutil;
 mod hash;
+pub mod history;
 mod index;
 pub mod model;
 pub mod object;

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::cbor::Value;
 use crate::change::{Class, Field, Kind, Record};
 
 /// Distance within which an object without an ID counts as the same one, if
@@ -35,6 +36,69 @@ pub struct Object {
     /// What to say about the object when it appears or goes, such as its
     /// value.
     pub summary: Option<String>,
+}
+
+impl Object {
+    /// Encodes the object for a cache.
+    pub fn to_cbor(&self) -> Value {
+        let field = |(name, (class, field)): (&String, &(Class, Field))| {
+            Value::Array(vec![
+                name.as_str().into(),
+                Value::Int(*class as i64),
+                field.to_cbor(),
+            ])
+        };
+        let optional = |s: &Option<String>| s.as_deref().map_or(Value::Null, Value::from);
+        let at = |(x, y)| Value::Array(vec![Value::Int(x), Value::Int(y)]);
+        Value::Array(vec![
+            self.id.as_str().into(),
+            self.kind.into(),
+            self.name.as_str().into(),
+            Value::Int(self.class as i64),
+            Value::Array(self.fields.iter().map(field).collect()),
+            optional(&self.key),
+            self.at.map_or(Value::Null, at),
+            Value::Array(self.reads.iter().map(|s| s.as_str().into()).collect()),
+            optional(&self.summary),
+        ])
+    }
+
+    /// Decodes a cached object whose kind is one of `kinds`.
+    pub fn from_cbor(value: &Value, kinds: &[&'static str]) -> Option<Object> {
+        let [id, kind, name, class, fields, key, at, reads, summary] = value.as_array()? else {
+            return None;
+        };
+        let owned = |v: &Value| v.as_text().map(str::to_owned);
+        let class_of = |v: &Value| {
+            Class::ALL
+                .into_iter()
+                .find(|c| Some(*c as i64) == v.as_int())
+        };
+        let field = |v: &Value| {
+            let [name, class, field] = v.as_array()? else {
+                return None;
+            };
+            Some((owned(name)?, (class_of(class)?, Field::from_cbor(field)?)))
+        };
+        Some(Object {
+            id: owned(id)?,
+            kind: kinds.iter().find(|k| Some(**k) == kind.as_text())?,
+            name: owned(name)?,
+            class: class_of(class)?,
+            fields: fields
+                .as_array()?
+                .iter()
+                .map(field)
+                .collect::<Option<_>>()?,
+            key: owned(key),
+            at: match at.as_array() {
+                Some([x, y]) => Some((x.as_int()?, y.as_int()?)),
+                _ => None,
+            },
+            reads: reads.as_array()?.iter().map(owned).collect::<Option<_>>()?,
+            summary: owned(summary),
+        })
+    }
 }
 
 /// An object of the old side and the same object on the new side.
@@ -102,7 +166,7 @@ pub fn matching<'a>(old: &'a [Object], new: &'a [Object]) -> Matching<'a> {
     rest.retain(|o| !taken_old.contains(&(o.kind, o.id.as_str())));
     unmatched.retain(|o| !taken_new.contains(&(o.kind, o.id.as_str())));
 
-    // By position, nearest first. Without a key there is nothing better.
+    // By position, the same name first, then the nearest.
     let mut near = Vec::new();
     let feasible = unmatched.len().saturating_mul(rest.len()) <= MAX_COMPARISONS;
     for (i, new) in unmatched
@@ -117,14 +181,15 @@ pub fn matching<'a>(old: &'a [Object], new: &'a [Object]) -> Matching<'a> {
             {
                 let distance = a.0.abs_diff(b.0).max(a.1.abs_diff(b.1));
                 if distance <= NEAR as u64 {
-                    near.push((distance, i, j));
+                    // Two planes can start at the same corner.
+                    near.push((old.name != new.name, distance, i, j));
                 }
             }
         }
     }
     near.sort_unstable();
     let (mut used_new, mut used_old) = (vec![false; unmatched.len()], vec![false; rest.len()]);
-    for (_, i, j) in near {
+    for (_, _, i, j) in near {
         if !used_new[i] && !used_old[j] {
             (used_new[i], used_old[j]) = (true, true);
             pairs.push((rest[j], unmatched[i]));

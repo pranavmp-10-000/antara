@@ -23,7 +23,7 @@ pub(crate) fn text(value: &str) -> Field {
 
 /// Compares every schematic that changed, and the nets of every design that
 /// contains one.
-pub fn schematics(old: &Source, new: &Source, changed: &[&str], cache: &mut Cache) -> Result<Diff> {
+pub fn schematics(old: &Source, new: &Source, changed: &[&str], cache: &Cache) -> Result<Diff> {
     let before = Schematics::load(old, cache)?;
     let after = Schematics::load(new, cache)?;
     let tainted = tainted(&before, &after);
@@ -458,7 +458,14 @@ fn show(pin: &Pin) -> String {
 }
 
 /// Compares the nets of a design.
-fn nets(root: &str, old: &[Net], new: &[Net], out: &mut Vec<Record>) {
+///
+/// Returns the new name of each old net that is still there.
+pub(crate) fn nets(
+    root: &str,
+    old: &[Net],
+    new: &[Net],
+    out: &mut Vec<Record>,
+) -> HashMap<String, String> {
     type Key<'a> = (&'a str, &'a str);
     // A symbol whose ID changed is still the same if its reference is.
     fn symbols(nets: &[Net]) -> BTreeMap<&str, &str> {
@@ -657,6 +664,41 @@ fn nets(root: &str, old: &[Net], new: &[Net], out: &mut Vec<Record>) {
             out.push(pins);
         }
     }
+    let names = old.iter().zip(&old_to_new);
+    names
+        .filter_map(|(o, j)| Some((o.name.clone(), new[(*j)?].name.clone())))
+        .collect()
+}
+
+/// The symbols and sheets of a file, and the nets of the design it is the root
+/// of.
+pub(crate) fn schematic_objects(source: &Source, path: &str, cache: &Cache) -> Result<Vec<Object>> {
+    let all = Schematics::load(source, cache)?;
+    let Some(sheet) = all.sheets.get(path) else {
+        return Ok(vec![]);
+    };
+    let mut out = objects(sheet, &|i| all.describe(path, i));
+    if let Some(design) = all.designs.get(path) {
+        out.extend(derive(design).iter().map(net_object));
+    }
+    Ok(out)
+}
+
+pub(crate) fn net_object(net: &Net) -> Object {
+    let mut pins: Vec<String> = net.pins.iter().map(show).collect();
+    pins.sort_by_key(|p| natural(p));
+    pins.dedup();
+    Object {
+        id: format!("net:{}", net.name),
+        kind: "net",
+        name: unescape(&net.name),
+        class: Class::Functional,
+        fields: BTreeMap::from([("pins".into(), (Class::Functional, Field::List(pins)))]),
+        key: None,
+        at: None,
+        reads: vec![],
+        summary: None,
+    }
 }
 
 /// A part to buy.
@@ -737,9 +779,9 @@ pub struct BomDiff {
 
 /// Compares the bills of materials of every design whose root `files` accepts.
 pub fn bom(old: &Source, new: &Source, files: &dyn Fn(&str) -> bool) -> Result<BomDiff> {
-    let mut cache = Cache::default();
-    let before = Schematics::load(old, &mut cache)?;
-    let after = Schematics::load(new, &mut cache)?;
+    let cache = Cache::default();
+    let before = Schematics::load(old, &cache)?;
+    let after = Schematics::load(new, &cache)?;
     let tainted = tainted(&before, &after);
     let (mut a, mut b) = (BTreeMap::new(), BTreeMap::new());
     let mut failed = [&before.failed[..], &after.failed[..]].concat();

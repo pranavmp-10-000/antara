@@ -93,7 +93,7 @@ fn decimal(n: i64, digits: usize) -> String {
 }
 
 /// The value of a field as text; `units` adds the unit.
-fn value(field: &Field, units: bool) -> String {
+pub fn value(field: &Field, units: bool) -> String {
     let unit = |name| if units { name } else { "" };
     match field {
         Field::Text(s) => line(s),
@@ -108,7 +108,7 @@ fn value(field: &Field, units: bool) -> String {
     }
 }
 
-fn json_field(field: &Field) -> Value {
+pub fn json_field(field: &Field) -> Value {
     match field {
         Field::Text(s) => json!(s),
         Field::Bool(b) => json!(b),
@@ -157,10 +157,10 @@ pub fn json(body: Value) -> String {
 }
 
 /// Name of the object with its kind where the name alone is not clear.
-fn label(r: &Record) -> String {
+pub fn label(r: &Record) -> String {
     let name = line(&r.name);
     match r.object_kind.as_str() {
-        "symbol" | "part" | "footprint" | "drawing" | "page" | "design" => name,
+        "symbol" | "part" | "footprint" | "drawing" | "page" | "design" | "board" => name,
         kind => format!("{kind} {name}"),
     }
 }
@@ -198,6 +198,10 @@ pub fn sentence(r: &Record) -> String {
         (Kind::Derived, "pins") => pins(r),
         (_, "formatting") => "saved again without a design change".into(),
         (_, "id") => "has a new ID".into(),
+        (_, "rerouted") => {
+            let count = |f: Option<String>| f.unwrap_or_else(|| "0".into());
+            format!("rerouted: {} removed, {} added", count(old), count(new))
+        }
         _ if r.object_kind == "drawing" => {
             format!("{} {field} changed", new.unwrap_or_default())
         }
@@ -294,7 +298,10 @@ fn whole_file(records: &[Record], shown: &BTreeSet<Class>) -> Option<(Kind, Stri
         .iter()
         .filter(|r| r.kind == file.kind && r.class == Class::Functional)
     {
-        if r.object_kind != "file" {
+        if !matches!(
+            r.object_kind.as_str(),
+            "file" | "routing" | "drawing" | "board"
+        ) {
             *kinds.entry(&r.object_kind).or_default() += 1;
         }
     }
@@ -371,7 +378,7 @@ pub fn stat(records: &[Record]) -> String {
 }
 
 /// Quotes a value if it would not read as one word.
-fn word(s: &str) -> String {
+pub fn word(s: &str) -> String {
     let plain = !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains('"');
     if plain { line(s) } else { json!(s).to_string() }
 }
@@ -384,7 +391,9 @@ pub fn compact_record(r: &Record) -> String {
         _ => '~',
     };
     let kind = match r.object_kind.as_str() {
-        "symbol" | "part" | "footprint" | "drawing" | "page" | "design" | "file" => String::new(),
+        "symbol" | "part" | "footprint" | "drawing" | "page" | "design" | "board" | "file" => {
+            String::new()
+        }
         kind => format!("{} ", kind.replace(' ', "-")),
     };
     let name = if r.object_kind == "file" {
@@ -412,6 +421,11 @@ pub fn compact_record(r: &Record) -> String {
         (_, "formatting" | "id") => field.to_owned(),
         (_, "unreadable") => format!("unreadable {}", show(&r.new).unwrap_or_default()),
         (_, "not compared") => format!("not-compared {}", show(&r.new).unwrap_or_default()),
+        (_, "rerouted") => format!(
+            "pieces -{} +{}",
+            show(&r.old).unwrap_or_default(),
+            show(&r.new).unwrap_or_default()
+        ),
         _ if r.object_kind == "drawing" => {
             format!("{} {}", word(field), show(&r.new).unwrap_or_default())
         }

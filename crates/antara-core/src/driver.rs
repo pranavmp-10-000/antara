@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::change::{Class, Field, Kind, Record};
-use crate::model::natural;
+use crate::model::{Object, natural};
 use crate::repo::{Change, Snapshot, changes};
 use crate::{Hash, Repo, Result};
 
@@ -39,6 +39,21 @@ impl<'a> Source<'a> {
         self.repo.read(self.snapshot, path)
     }
 
+    /// Something derived from a file's content that was kept under `name`.
+    pub fn cached(&self, name: &str, path: &str) -> Option<Vec<u8>> {
+        self.repo
+            .derived_read(&format!("cache/{name}"), &self.id(path)?.to_string())
+    }
+
+    /// Keeps something derived from a file's content under `name`, which must
+    /// change whenever the same content would give something else.
+    pub fn cache(&self, name: &str, path: &str, bytes: &[u8]) {
+        if let Some(id) = self.id(path) {
+            self.repo
+                .derived_write(&format!("cache/{name}"), &id.to_string(), bytes);
+        }
+    }
+
     /// Reads a text file; `None` if it does not exist or is not UTF-8.
     pub fn text(&self, path: &str) -> Result<Option<String>> {
         Ok(self
@@ -64,15 +79,16 @@ pub trait Driver {
     /// Whether the driver understands this file.
     fn handles(&self, path: &str) -> bool;
 
-    /// Whether a change to this file can change what the driver reports about
-    /// others.
-    fn affected_by(&self, path: &str) -> bool {
-        self.handles(path)
-    }
+    /// Raise this whenever the same files would give other records; the
+    /// history index is then built again.
+    fn version(&self) -> u32;
 
     /// Compares two states. `changed` lists the files that differ and that
-    /// this driver is affected by.
+    /// this driver handles.
     fn diff(&self, old: &Source, new: &Source, changed: &[&str]) -> Result<Diff>;
+
+    /// The objects of one file, with the same identities as in the records.
+    fn objects(&self, source: &Source, path: &str) -> Result<Vec<Object>>;
 }
 
 /// Compares two snapshots with every driver. Files that no driver
@@ -94,7 +110,7 @@ pub fn compare(
         let own: Vec<&str> = paths
             .iter()
             .copied()
-            .filter(|p| driver.affected_by(p))
+            .filter(|p| driver.handles(p))
             .collect();
         if own.is_empty() {
             continue;
@@ -102,7 +118,7 @@ pub fn compare(
         let diff = driver.diff(&before, &after, &own)?;
         out.extend(diff.records);
         failed.extend(diff.failed);
-        understood.extend(own.into_iter().filter(|p| driver.handles(p)));
+        understood.extend(own);
     }
     let described: BTreeSet<String> = out.iter().map(|r| r.file.clone()).collect();
     for (path, change) in &changes {
@@ -143,7 +159,8 @@ pub fn compare(
     let rank = |kind: &str| match kind {
         "file" => 0,
         "net" => 2,
-        "drawing" | "page" => 3,
+        "routing" => 3,
+        "drawing" | "page" => 4,
         _ => 1,
     };
     out.sort_by_cached_key(|r| {

@@ -111,7 +111,7 @@ impl Field {
         }
     }
 
-    fn to_cbor(&self) -> Value {
+    pub(crate) fn to_cbor(&self) -> Value {
         let (tag, value) = match self {
             Field::Text(s) => (0, Value::Text(s.clone())),
             Field::Bool(b) => (1, Value::Bool(*b)),
@@ -126,7 +126,7 @@ impl Field {
         Value::Array(vec![Value::Int(tag), value])
     }
 
-    fn from_cbor(value: &Value) -> Option<Field> {
+    pub(crate) fn from_cbor(value: &Value) -> Option<Field> {
         let [tag, value] = value.as_array()? else {
             return None;
         };

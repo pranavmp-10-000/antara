@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use antara_kicad::netlist::{Design, derive};
+use antara_kicad::netlist::{Design, derive, unescape};
 use antara_kicad::schematic::Sheet;
 use antara_kicad::sexpr::{Document, Node};
 
@@ -61,8 +61,9 @@ fn main() -> ExitCode {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["convert", path] => convert(path).iter().for_each(|line| println!("{line}")),
         ["check", root, nets] => {
-            let expected: BTreeSet<String> = read(nets).lines().map(str::to_owned).collect();
-            let found = ours(root);
+            // KiCad 8 writes `/` in a name as it is, KiCad 10 as `{slash}`.
+            let expected: BTreeSet<String> = read(nets).lines().map(unescape).collect();
+            let found: BTreeSet<String> = ours(root).iter().map(|n| unescape(n)).collect();
             expected
                 .difference(&found)
                 .for_each(|line| println!("only KiCad:  {line}"));

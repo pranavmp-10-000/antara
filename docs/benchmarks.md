@@ -1,5 +1,7 @@
 # Benchmarks
 
+## Store size
+
 Measured with `scripts/benchmark.sh` on 2026-12-25 (12 threads, local SSD, zstd level 3 on commit and 19 in `gc`). Each run replays 20 commits, spread evenly over the repository's history, into three stores and packs each one. In the *git + lfs* store, CAD, image, PDF and archive files are in LFS and KiCad's text files are in Git, as is usual.
 
 Store size in MB after packing; the smallest is bold:
@@ -24,3 +26,14 @@ Run it on your own project:
 cargo build --release
 scripts/benchmark.sh <git-repo> [<directory-in-repo>]
 ```
+
+## Diffing boards
+
+`antara diff` after moving one footprint and one track, on the largest boards of the KiCad 10 demos. *First* parses both versions; *again* uses the parsed forms that the first run kept.
+
+| Board | Size | First | Again | Peak memory, first |
+| --- | --- | --- | --- | --- |
+| `jetson-agx-thor-baseboard` | 85 MB | 1.49 s | 0.14 s | 1.1 GB |
+| `vme-wren` | 70 MB | 0.95 s | 0.15 s | 0.7 GB |
+
+The gate of phase 4 is 2 s and 0.2 s for a board of 20 MB.

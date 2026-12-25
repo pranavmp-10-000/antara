@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, TryLockError};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -946,7 +947,9 @@ impl Repo {
     pub fn gc(&self, prune: bool) -> Result<Gc> {
         let _lock = self.lock()?;
         if !prune {
-            return self.store.gc(|_| true);
+            let done = self.store.gc(|_| true);
+            self.clean_cache();
+            return done;
         }
         let (roots, mut problems) = self.roots()?;
         // Without its branch or the index, what they lead to looks unneeded.
@@ -973,7 +976,9 @@ impl Repo {
                 todo.extend(self.links(&hash, kind)?);
             }
         }
-        self.store.gc(|hash| reached.contains(hash))
+        let done = self.store.gc(|hash| reached.contains(hash));
+        self.clean_cache();
+        done
     }
 
     /// The files of a commit; no commit has no files.
@@ -1027,6 +1032,64 @@ impl Repo {
             return Ok(self.worktree.metadata(path)?.map(|m| m.len()));
         }
         self.store.blob(&entry.hash).map(|b| Some(b.size))
+    }
+
+    /// Reads something derived; `None` if it is missing or damaged. An entry
+    /// is the BLAKE3 of the rest, then zstd data.
+    pub(crate) fn derived_read(&self, dir: &str, name: &str) -> Option<Vec<u8>> {
+        let bytes = fs::read(self.dir.join(dir).join(name)).ok()?;
+        let (sum, data) = bytes.split_first_chunk::<32>()?;
+        (content_hash(data).0 == *sum)
+            .then(|| zstd::decode_all(data).ok())
+            .flatten()
+    }
+
+    /// Keeps something that can be derived again. Failing to is no reason to
+    /// stop anything.
+    pub(crate) fn derived_write(&self, dir: &str, name: &str, bytes: &[u8]) {
+        let dir = self.dir.join(dir);
+        let Ok(data) = zstd::bulk::compress(bytes, 1) else {
+            return;
+        };
+        // Not in `tmp`: this runs without the lock, and whoever holds that
+        // cleans up there.
+        if fs::create_dir_all(&dir).is_ok()
+            && let Ok((temp, mut file)) = fsutil::temp_file(&dir)
+        {
+            let sum = content_hash(&data).0;
+            let written = file.write_all(&sum).and_then(|()| file.write_all(&data));
+            if written
+                .and_then(|()| fs::rename(&temp, dir.join(name)))
+                .is_err()
+            {
+                let _ = fs::remove_file(&temp);
+            }
+        }
+    }
+
+    /// Deletes everything derived in one directory.
+    pub(crate) fn derived_clear(&self, dir: &str) -> Result<()> {
+        let dir = self.dir.join(dir);
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::io(&dir)(e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Deletes derived data for objects that are not in the store, such as
+    /// versions of a file that were never committed.
+    fn clean_cache(&self) {
+        let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+        let cached = list(&self.dir.join("cache")).flat_map(|d| list(&d.path()));
+        for entry in cached.chain(list(&self.dir.join(crate::history::HISTORY))) {
+            let id = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<Hash>().ok());
+            if !id.is_some_and(|id| self.store.has(&id)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Objects that an object points at.

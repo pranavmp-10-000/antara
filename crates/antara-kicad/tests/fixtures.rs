@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use antara_kicad::board::Board;
 use antara_kicad::netlist::{Design, derive};
 use antara_kicad::schematic::Sheet;
 use antara_kicad::sexpr::Document;
@@ -24,8 +25,8 @@ fn files(extension: &str) -> Vec<PathBuf> {
 
 #[test]
 fn parse_and_write_change_nothing() {
-    let files = files("kicad_sch");
-    assert!(files.len() >= 4);
+    let files = [files("kicad_sch"), files("kicad_pcb")].concat();
+    assert!(files.len() >= 6);
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         // A token that no version of KiCad has must survive as well.
@@ -101,4 +102,41 @@ fn sheets_that_contain_each_other_end() {
         (sheet (uuid "s2") (property "Sheetname" "y") (property "Sheetfile" "b.kicad_sch")))"#;
     let mut load = |_: &str| Some(Arc::new(Sheet::parse(sheet).unwrap()));
     assert_eq!(Design::load("a.kicad_sch", None, &mut load).uses.len(), 2);
+}
+
+/// The cache must give back exactly what the parser found.
+#[test]
+fn cached_boards_are_the_same() {
+    for path in files("kicad_pcb") {
+        let board = Board::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            board.objects.len() > 80 && board.routes.len() > 60,
+            "{}",
+            path.display()
+        );
+        let bytes = board.encode();
+        assert!(
+            Board::decode(&bytes).as_ref() == Some(&board),
+            "{}",
+            path.display()
+        );
+        assert!(Board::decode(&bytes[..bytes.len() / 2]).is_none());
+    }
+}
+
+#[test]
+fn damaged_boards_do_not_panic() {
+    let path = files("kicad_pcb")
+        .into_iter()
+        .find(|p| p.ends_with("kicad4.kicad_pcb"))
+        .unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    for n in 0..60 {
+        let mut bytes = text.clone().into_bytes();
+        for k in 0..40 {
+            let at = (n * 7919 + k * 104_729) * 31 % bytes.len();
+            bytes[at] = b"09-. x\""[(n + k) % 7];
+        }
+        let _ = Board::parse(&String::from_utf8_lossy(&bytes));
+    }
 }

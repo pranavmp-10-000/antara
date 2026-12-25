@@ -8,8 +8,8 @@ Antara is built in ten phases after the skeleton. Each one ends with something y
 | 1. Local history | Commit, branch and restore any file | Rust | Built |
 | 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | Built |
 | 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | Built |
-| 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | Next |
-| 5. SolidCraft diff | Parameter and feature diff | SolidCraft | |
+| 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | Built |
+| 5. SolidCraft diff | Parameter and feature diff | SolidCraft | Next |
 | 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | |
 | 7. KiCad merge | Object-level merge and `resolve` | KiCad 8+ | |
 | 8. SolidCraft merge | Linked conflicts across parts and files | SolidCraft | |
@@ -71,7 +71,7 @@ antara fsck
 
 **Try it:** move a connector and reroute one net, then run `antara diff`, `antara diff --visual` and `antara log --item J1`.
 
-**Gate:** a 20 MB board diffs in under 2 s, or under 200 ms once parsed. Rebuilding the index gives the same answers as before.
+**Gate:** a 20 MB board diffs in under 2 s, or under 200 ms once parsed. Rebuilding the index gives the same answers as before. Measured results are in [benchmarks.md](benchmarks.md#diffing-boards).
 
 ## Phase 5: SolidCraft diff
 
@@ -138,6 +138,9 @@ Checks made on 2026-12-25 changed some details of the [design](design.md):
 - **Own KiCad parser.** `kiutils_sexpr` 0.1.1 and `kiutils_kicad` 0.3.0 read all 184 schematics and boards of the test corpus. Their lossless output is the saved input, though, so it proves nothing about the tree, they read the escape `\n` as the letter `n`, and they copy every token. Antara's parser keeps positions only and writes files back from the tree.
 - **Drivers see whole snapshots.** A net runs through every sheet of a design, so a driver compares two states of all files, not two versions of one.
 - **`diff` compares `HEAD` with the working copy**, staged or not. `--staged` compares `HEAD` with the index.
+- **Board nets are compared like schematic nets,** from the pads, beside the routing of each net. A renamed net therefore does not show as copper that went and came.
+- **Upgrading the file format is not a design change.** Settings that only exist on one side because KiCad added or moved them count as metadata. Boards from KiCad 4, 5, 6 and 7 were compared with the same boards saved by KiCad 10.
+- **The history index is a file per commit** in `.antara/history`, written on commit and whenever an entry is missing.
 - **SolidCraft backups.** Saving leaves a `.bak` file, so it joins the default ignores.
 
 ## Open decisions

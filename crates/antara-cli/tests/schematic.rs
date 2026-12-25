@@ -497,6 +497,7 @@ fn values_from_symbol_instances() {
         assert!(old.contains(&own));
         old = old.replace(&own, "");
     }
+    old = old.replace("eeschema", "eeschema 6");
     for text in ["10k", "1k", "R_0402"] {
         let (value, empty) = (format!(" \"{text}\" (at 0"), " \"\" (at 0");
         old = old.replace(&value, empty);

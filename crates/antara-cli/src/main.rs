@@ -5,6 +5,8 @@ mod design;
 mod raw;
 mod render;
 mod text;
+mod trace;
+mod visual;
 
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -61,7 +63,23 @@ enum Command {
         /// Show at most this many commits
         #[arg(short = 'n', long, value_name = "N")]
         max_count: Option<usize>,
+        /// Only commits that changed this object, such as R12, or its nets
+        #[arg(long, value_name = "NAME", group = "object")]
+        item: Option<String>,
+        /// Only commits that changed this net or its routing
+        #[arg(long, value_name = "NAME", group = "object")]
+        net: Option<String>,
+        /// With --item or --net, show cosmetic and metadata changes too
+        #[arg(long, requires = "object")]
+        all: bool,
+        #[command(flatten)]
+        output: render::Output,
     },
+    /// Show who last changed each field of an object
+    Blame(trace::BlameArgs),
+    /// Work with the history index behind `log --item` and `blame`
+    #[command(subcommand)]
+    Index(Index),
     /// Show a commit and what it changed
     Show {
         /// Commit to show
@@ -126,6 +144,12 @@ enum Command {
     },
     /// Verify every stored object and reference
     Fsck,
+}
+
+#[derive(Subcommand)]
+enum Index {
+    /// Throw the index away and compute it again
+    Rebuild,
 }
 
 #[derive(Subcommand)]

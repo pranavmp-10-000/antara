@@ -43,9 +43,10 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
         Command::Commit { message, author } => {
             let author = author.unwrap_or_else(default_author);
             let hash = repo.commit(&author, now(), &message)?;
-            let files = repo.commit_changes(&repo.store.commit(&hash)?)?.len();
+            let commit = repo.store.commit(&hash)?;
+            let files = repo.commit_changes(&commit)?.len();
             let at = head_name(&repo)?;
-            let title = line(message.lines().next().unwrap_or_default());
+            let title = title(&commit);
             let s = if files == 1 { "" } else { "s" };
             out = format!("[{at} {}] {title}\n{files} file{s} changed\n", hash.short());
         }
@@ -202,6 +203,12 @@ fn log(repo: &Repo, rev: &str, path: Option<&str>, max: usize, out: &mut String)
         }
         describe(&hash, &commit, out);
         shown += 1;
+    }
+    if let (0, Some(path)) = (shown, path) {
+        let hint = "to start from a branch or commit, use --rev";
+        return Err(Error::NotFound(format!(
+            "no commit changed {path:?} ({hint})"
+        )));
     }
     Ok(())
 }

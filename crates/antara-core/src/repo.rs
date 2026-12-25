@@ -19,7 +19,9 @@ pub const DEFAULT_BRANCH: &str = "main";
 const FORMAT: &str = "1";
 
 /// Limits that stop a hostile tree object from exhausting memory.
-const MAX_FILES: usize = 5_000_000;
+const MAX_ENTRIES: usize = 5_000_000;
+/// A directory counts as this many files, because it takes a read.
+const DIR_COST: usize = 25;
 const MAX_TREE_DEPTH: usize = 256;
 
 /// Every file of a snapshot, keyed by path from the root.
@@ -170,12 +172,16 @@ impl Repo {
                 part => full.push(part),
             }
         }
-        // An absolute path may reach the root through a link.
-        if !full.starts_with(&self.root)
-            && let (Some(dir), Some(name)) = (full.parent(), full.file_name())
-            && let Ok(dir) = dir.canonicalize()
-        {
-            full = dir.join(name);
+        // An absolute path may reach the root through a link. What follows need
+        // not exist any more.
+        if !full.starts_with(&self.root) {
+            let ancestors: Vec<&Path> = full.ancestors().collect();
+            let inside = ancestors.into_iter().rev().find_map(|dir| {
+                let real = dir.canonicalize().ok()?;
+                let rest = full.strip_prefix(dir).ok()?;
+                real.starts_with(&self.root).then(|| real.join(rest))
+            });
+            full = inside.ok_or_else(outside)?;
         }
         let rest = full.strip_prefix(&self.root).map_err(|_| outside())?;
         let parts: Option<Vec<&str>> = rest.iter().map(|p| p.to_str()).collect();
@@ -208,10 +214,17 @@ impl Repo {
             "HEAD" | "@" => self
                 .head_commit()?
                 .ok_or_else(|| Error::NotFound("there are no commits yet".into()))?,
-            _ => match self.refs.branch(base).ok().flatten() {
-                Some(hash) => hash,
-                None => self.by_prefix(base)?.ok_or_else(unknown)?,
-            },
+            _ => {
+                // A damaged branch is an error, not another name for a hash.
+                let branch = match check_name(base) {
+                    Ok(()) => self.refs.branch(base)?,
+                    Err(_) => None,
+                };
+                match branch {
+                    Some(hash) => hash,
+                    None => self.by_prefix(base)?.ok_or_else(unknown)?,
+                }
+            }
         };
         while let Some(rest) = steps.strip_prefix(['~', '^']) {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -240,9 +253,13 @@ impl Repo {
             return Ok(None);
         }
         let prefix = prefix.to_ascii_lowercase();
+        let is_commit = |hash: &Hash| self.store.kind(hash) == Some(Kind::Commit);
+        if let Ok(hash) = prefix.parse::<Hash>() {
+            return Ok(Some(hash).filter(is_commit));
+        }
         let mut found = None;
         for hash in self.store.list()? {
-            if hash.to_string().starts_with(&prefix) && self.store.read(&hash)?.0 == Kind::Commit {
+            if hash.to_string().starts_with(&prefix) && is_commit(&hash) {
                 if found.is_some() {
                     return Err(Error::Invalid(format!("{prefix} matches several commits")));
                 }
@@ -255,18 +272,32 @@ impl Repo {
     /// Lists every file of a tree.
     pub fn tree_files(&self, tree: &Hash) -> Result<Files> {
         let mut out = Files::new();
-        self.flatten(tree, "", 0, &mut out)?;
+        let mut budget = MAX_ENTRIES;
+        self.flatten(tree, "", 0, &mut budget, &mut out)?;
         Ok(out)
     }
 
-    fn flatten(&self, tree: &Hash, prefix: &str, depth: usize, out: &mut Files) -> Result<()> {
+    fn flatten(
+        &self,
+        tree: &Hash,
+        prefix: &str,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut Files,
+    ) -> Result<()> {
         if depth > MAX_TREE_DEPTH {
             return Err(Error::Corrupt(format!("tree {tree}: nested too deeply")));
         }
         for entry in self.store.tree(tree)?.entries {
+            // Directories count too: a few trees that contain each other can
+            // stand for more of them than there is time for.
+            let cost = if entry.mode == Mode::Dir { DIR_COST } else { 1 };
+            *budget = budget
+                .checked_sub(cost)
+                .ok_or_else(|| Error::Corrupt("tree has too many entries".into()))?;
             let path = format!("{prefix}{}", entry.name);
             if entry.mode == Mode::Dir {
-                self.flatten(&entry.hash, &format!("{path}/"), depth + 1, out)?;
+                self.flatten(&entry.hash, &format!("{path}/"), depth + 1, budget, out)?;
             } else {
                 out.insert(
                     path,
@@ -275,9 +306,6 @@ impl Repo {
                         hash: entry.hash,
                     },
                 );
-            }
-            if out.len() > MAX_FILES {
-                return Err(Error::Corrupt("tree has too many files".into()));
             }
         }
         Ok(())
@@ -335,6 +363,11 @@ impl Repo {
         let _lock = self.lock()?;
         let mut index = self.index()?;
         for path in paths {
+            if let Some(other) = self.worktree.nested_repo(path) {
+                return Err(Error::Refused(format!(
+                    "{other} is a repository of its own"
+                )));
+            }
             let ignored = !path.is_empty() && self.worktree.is_ignored(path)?;
             if ignored && !force && under(&index.entries, path).next().is_none() {
                 return Err(Error::Refused(format!(
@@ -667,25 +700,29 @@ impl Repo {
             Some(commit) => self.commit_files(Some(commit))?,
             None => self.index()?.entries,
         };
-        let mut written = BTreeSet::new();
+        let mut wanted = BTreeMap::new();
         for path in paths {
-            let before = written.len();
-            for (path, entry) in under(&files, path) {
-                if let Some(other) = self.obstacle(path, &HashSet::new())? {
-                    return Err(Error::Refused(format!("{other} is in the way of {path}")));
-                }
-                if self.hash_working(path)?.as_ref() != Some(entry) {
-                    let content = self.store.read_file(&entry.hash)?;
-                    let file = self.worktree.prepare(path, entry.mode, &content)?;
-                    self.worktree.place(&file)?;
-                }
-                written.insert(path.clone());
-            }
-            if written.len() == before && !written.iter().any(|w| is_under(w, path)) {
+            let before = wanted.len();
+            wanted.extend(under(&files, path));
+            if wanted.len() == before && !wanted.keys().any(|w| is_under(w, path)) {
                 return Err(Error::NotFound(format!("no tracked file matches {path:?}")));
             }
         }
-        Ok(written.len())
+        // Discard nothing before it is certain that everything can be written.
+        let mut prepared = Vec::new();
+        for (path, entry) in &wanted {
+            if let Some(other) = self.obstacle(path, &HashSet::new())? {
+                return Err(Error::Refused(format!("{other} is in the way of {path}")));
+            }
+            if self.hash_working(path)?.as_ref() != Some(*entry) {
+                let content = self.store.read_file(&entry.hash)?;
+                prepared.push(self.worktree.prepare(path, entry.mode, &content)?);
+            }
+        }
+        for file in &prepared {
+            self.worktree.place(file)?;
+        }
+        Ok(wanted.len())
     }
 
     /// Makes the staged version of each path the same as in `source`, or in
@@ -753,6 +790,14 @@ impl Repo {
                 Err(e) => problems.push(e.to_string()),
             }
         }
+        if let Ok(Head::Branch(name)) = self.refs.head()
+            && self.refs.branch(&name).is_ok_and(|b| b.is_none())
+            && self.has_history(&good)?
+        {
+            problems.push(format!(
+                "HEAD: branch {name} does not exist, but there are commits"
+            ));
+        }
         report.problems = problems;
         report.objects = good.len();
 
@@ -778,6 +823,18 @@ impl Repo {
         let reached: HashSet<Hash> = seen.into_iter().map(|(h, _)| h).collect();
         report.unreachable = good.difference(&reached).count();
         Ok(report)
+    }
+
+    /// Whether anything was committed. A lone commit without a parent does not
+    /// count: the first commit may have been interrupted.
+    fn has_history(&self, objects: &HashSet<Hash>) -> Result<bool> {
+        if !self.refs.names()?.is_empty() {
+            return Ok(true);
+        }
+        let mut commits = objects
+            .iter()
+            .filter(|h| self.store.kind(h) == Some(Kind::Commit));
+        Ok(commits.any(|h| self.store.commit(h).is_ok_and(|c| !c.parents.is_empty())))
     }
 
     /// Objects that an object points at.

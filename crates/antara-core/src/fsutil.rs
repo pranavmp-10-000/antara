@@ -51,6 +51,13 @@ pub fn sync_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Creates a directory and its parents, and makes each new one durable.
+pub fn create_dirs(dir: &Path) -> Result<()> {
+    let new: Vec<&Path> = dir.ancestors().take_while(|d| !d.is_dir()).collect();
+    fs::create_dir_all(dir).map_err(Error::io(dir))?;
+    new.into_iter().rev().try_for_each(sync_parent)
+}
+
 /// Reads a file, or `None` if it does not exist.
 pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {

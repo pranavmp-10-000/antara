@@ -5,6 +5,7 @@
 //! data. Files appear by rename, so a crash never leaves a partial object.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::object::{Blob, Commit, Kind, Tree};
@@ -42,12 +43,12 @@ impl Store {
     pub fn put(&self, kind: Kind, bytes: &[u8]) -> Result<Hash> {
         let hash = kind.hash(bytes);
         let path = self.path(&hash);
-        if path.is_file() {
+        // Storing an object again replaces a damaged copy.
+        if path.is_file() && self.read(&hash).is_ok() {
             return Ok(hash);
         }
-        if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
-            fs::create_dir_all(dir).map_err(Error::io(dir))?;
-            fsutil::sync_parent(dir)?;
+        if let Some(dir) = path.parent() {
+            fsutil::create_dirs(dir)?;
         }
         let mut data = Vec::with_capacity(HEADER + bytes.len());
         data.extend_from_slice(&[kind as u8, RAW]);
@@ -55,6 +56,15 @@ impl Store {
         data.extend_from_slice(bytes);
         fsutil::write_atomic(&self.tmp, &path, &data)?;
         Ok(hash)
+    }
+
+    /// Type of an object, without verifying its content; `None` if it is
+    /// missing or damaged beyond recognition.
+    pub fn kind(&self, hash: &Hash) -> Option<Kind> {
+        let mut byte = [0];
+        let mut file = fs::File::open(self.path(hash)).ok()?;
+        file.read_exact(&mut byte).ok()?;
+        Kind::from_byte(byte[0])
     }
 
     /// Reads an object of any type and verifies it against its address.

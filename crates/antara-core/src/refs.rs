@@ -85,7 +85,7 @@ impl Refs {
             return Err(clash());
         }
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|_| clash())?;
+            fsutil::create_dirs(dir).map_err(|_| clash())?;
         }
         self.write(&path, &commit.to_string())
     }
@@ -161,7 +161,7 @@ fn list(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
 pub fn check_name(name: &str) -> Result<()> {
     let part_ok = |p: &str| object::valid_name(p) && !p.starts_with('.') && !p.ends_with(".lock");
     let char_ok = |c: char| !c.is_control() && !" ~^:?*[\\".contains(c);
-    let ok = name != "HEAD"
+    let ok = !matches!(name, "HEAD" | "@")
         && !name.starts_with('-')
         && !name.contains("..")
         && name.split('/').all(part_ok)

@@ -437,3 +437,142 @@ fn fsck_reports_every_problem_and_skips_stray_files() {
         "{text}"
     );
 }
+
+fn object_path(s: &Sandbox, hash: &str) -> std::path::PathBuf {
+    s.path(&format!(".antara/objects/{}/{}", &hash[..2], &hash[2..]))
+}
+
+#[test]
+fn adding_again_repairs_a_damaged_object() {
+    let s = Sandbox::new();
+    s.write("a", "some content");
+    s.ok(&["add", "a"]);
+    let chunk = antara_core::object::Kind::Chunk
+        .hash(b"some content")
+        .to_string();
+    std::fs::write(object_path(&s, &chunk), "cut").unwrap();
+    assert_eq!(s.command(&["fsck"]).status().unwrap().code(), Some(1));
+    s.ok(&["add", "a"]);
+    s.ok(&["fsck"]);
+}
+
+#[test]
+fn a_lost_or_damaged_branch_is_noticed() {
+    let s = Sandbox::new();
+    for n in ["1", "2"] {
+        s.write("a", n);
+        s.commit(n);
+    }
+    let tip = std::fs::read(s.path(".antara/refs/heads/main")).unwrap();
+    std::fs::write(s.path(".antara/refs/heads/main"), "garbage").unwrap();
+    assert!(
+        s.fails(&["show", "main"])
+            .contains("corrupt data: branch main")
+    );
+    std::fs::remove_file(s.path(".antara/refs/heads/main")).unwrap();
+    let out = s.command(&["fsck"]).output().unwrap();
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("branch main does not exist")
+    );
+    std::fs::write(s.path(".antara/refs/heads/main"), tip).unwrap();
+    s.ok(&["fsck"]);
+    assert_ne!(
+        s.command(&["branch", "@"]).status().unwrap().code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn restore_discards_nothing_if_it_fails() {
+    let s = Sandbox::new();
+    s.write("a", "1");
+    s.write("b", "unique");
+    s.commit("first");
+    s.write("a", "edit");
+    s.fails(&["restore", "a", "typo"]);
+    assert_eq!(s.read("a"), b"edit");
+    let chunk = antara_core::object::Kind::Chunk.hash(b"unique").to_string();
+    std::fs::remove_file(object_path(&s, &chunk)).unwrap();
+    s.write("b", "edit");
+    s.fails(&["restore", "."]);
+    assert_eq!(s.read("a"), b"edit");
+}
+
+#[test]
+fn a_nested_repository_is_left_alone() {
+    let s = Sandbox::new();
+    s.ok(&["init", "inner"]);
+    s.write("inner/sub/file", "x");
+    for path in ["inner", "inner/sub/file"] {
+        assert!(
+            s.fails(&["add", path])
+                .contains("inner is a repository of its own")
+        );
+    }
+    s.ok(&["add", "."]);
+    assert!(!s.ok(&["status"]).contains("inner"));
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_through_a_link_to_the_repository() {
+    let s = Sandbox::new();
+    s.write("lib/b", "1");
+    s.commit("first");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = elsewhere.path().join("link");
+    std::os::unix::fs::symlink(s.dir.path(), &link).unwrap();
+    std::fs::remove_dir_all(s.path("lib")).unwrap();
+    s.ok(&["restore", link.join("lib/b").to_str().unwrap()]);
+    assert_eq!(s.read("lib/b"), b"1");
+    s.ok(&["add", link.to_str().unwrap()]);
+    s.fails(&["add", elsewhere.path().to_str().unwrap()]);
+}
+
+/// Forty small trees that stand for 2^40 directories.
+#[test]
+fn a_tree_bomb_is_refused() {
+    use antara_core::object::{Commit, Kind, Mode, Tree, TreeEntry};
+    let s = Sandbox::new();
+    let store = antara_core::store::Store::open(&s.path(".antara"));
+    let mut tree = store.put(Kind::Tree, &Tree::default().encode()).unwrap();
+    for _ in 0..40 {
+        let entry = |name: &str| TreeEntry {
+            name: name.into(),
+            mode: Mode::Dir,
+            hash: tree,
+        };
+        let next = Tree {
+            entries: vec![entry("a"), entry("b")],
+            ..Tree::default()
+        };
+        tree = store.put(Kind::Tree, &next.encode()).unwrap();
+    }
+    let commit = Commit {
+        tree,
+        parents: vec![],
+        author: "x".into(),
+        time: 0,
+        message: "bomb".into(),
+        extra: Default::default(),
+    };
+    let hash = store
+        .put(Kind::Commit, &commit.encode())
+        .unwrap()
+        .to_string();
+    assert!(
+        s.fails(&["switch", "--detach", &hash])
+            .contains("too many entries")
+    );
+}
+
+#[test]
+fn log_of_something_that_is_not_a_path() {
+    let s = Sandbox::new();
+    s.write("a", "1");
+    s.ok(&["add", "."]);
+    assert!(s.ok(&["commit", "-m", "\ntitle"]).contains("] title\n"));
+    assert!(s.fails(&["log", "main"]).contains("--rev"));
+}

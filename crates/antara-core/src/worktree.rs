@@ -105,6 +105,13 @@ impl Worktree {
         Ok(found)
     }
 
+    /// The other repository that a path is in or names, if any.
+    pub fn nested_repo<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
+        let mut dirs = ends.map(|end| &path[..end]).filter(|dir| !dir.is_empty());
+        dirs.find(|dir| self.full(dir).join(REPO_DIR).is_dir())
+    }
+
     /// Mode and content of a file or link; `None` for anything else.
     pub fn read(&self, path: &str) -> Result<Option<(Mode, Vec<u8>)>> {
         let Some(meta) = self.metadata(path)? else {

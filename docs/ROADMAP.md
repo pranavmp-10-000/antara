@@ -5,8 +5,8 @@ Antara is built in ten phases after the skeleton. Each one ends with something y
 | Phase | You get | Needs installed | Status |
 | --- | --- | --- | --- |
 | 0. Skeleton | Building binary, CI, branch rules | Rust | Done |
-| 1. Local history | Commit, branch and restore any file | Rust | Next |
-| 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | |
+| 1. Local history | Commit, branch and restore any file | Rust | Built |
+| 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | Next |
 | 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | |
 | 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | |
 | 5. SolidCraft diff | Parameter and feature diff | SolidCraft | |
@@ -15,6 +15,8 @@ Antara is built in ten phases after the skeleton. Each one ends with something y
 | 8. SolidCraft merge | Linked conflicts across parts and files | SolidCraft | |
 | 9. Remotes | `serve`, `clone`, `push`, `pull`, shared locks | Rust | |
 | 10. Adoption | Git import, MCP server, releases | varies | |
+
+*Built* means the code and its automated tests are in; *Done* means the gate is also confirmed by hand.
 
 Phases 3 and 5 only depend on phase 2, so SolidCraft can come before KiCad if that is more useful.
 
@@ -128,6 +130,7 @@ Checks made on 2026-12-25 changed some details of the [design](design.md):
 - **STEP without OpenCascade, if possible.** `solidcraft-cli eval` accepts STEP files, so phase 6 starts by testing whether its measurements are enough for fingerprints. OpenCascade adds a C++ build and an LGPL dependency, so it is the fallback.
 - **KiCad 8 or newer.** ERC and DRC from the command line need it. Ubuntu 24.04 packages version 7, so use the KiCad PPA.
 - **Exact `.sc` rebuild is uncertain.** It depends on reproducing the compression SolidCraft used, which can change between its releases. Saved caches inside the archive also have to be stored, because checkout must be byte-exact. Phase 5 measures both costs.
+- **Blob records.** A blob stores the BLAKE3 of the whole file beside its chunk list, so that content can be compared even if chunking changes later. It does not store a detected format: the same bytes under two names must be one blob, so the format comes from the path when it is needed.
 - **SolidCraft backups.** Saving leaves a `.bak` file, so it joins the default ignores.
 
 ## Open decisions

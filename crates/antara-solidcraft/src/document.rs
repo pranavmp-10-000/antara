@@ -478,6 +478,8 @@ pub struct Names {
     names: BTreeMap<(&'static str, String), String>,
     /// How many things of a kind have a name.
     count: BTreeMap<(&'static str, String), usize>,
+    /// Number of each feature by name; `None` if several have the name.
+    features: BTreeMap<String, Option<String>>,
     /// Bytes that paths of fields took so far.
     paths: Cell<usize>,
     /// Whether they reached the limit.
@@ -498,7 +500,11 @@ impl Names {
             for entry in document.list(list) {
                 let Some(id) = id_of(entry) else { continue };
                 let name = short(text(entry, "name"));
-                if let Entry::Vacant(place) = self.names.entry((kind, id)) {
+                if let Entry::Vacant(place) = self.names.entry((kind, id.clone())) {
+                    if kind == "feature" {
+                        let entry = self.features.entry(name.clone());
+                        entry.and_modify(|e| *e = None).or_insert(Some(id));
+                    }
                     *self.count.entry((kind, name.clone())).or_default() += 1;
                     place.insert(name);
                 }
@@ -530,14 +536,8 @@ impl Names {
         let Some(name) = value.as_str() else {
             return value.to_string();
         };
-        let mut found = self
-            .names
-            .iter()
-            .filter(|((kind, _), n)| *kind == "feature" && *n == name);
-        match (found.next(), found.next()) {
-            (Some(((_, id), _)), None) => id.clone(),
-            _ => value.to_string(),
-        }
+        let id = self.features.get(name).cloned().flatten();
+        id.unwrap_or_else(|| value.to_string())
     }
 
     /// Whether there is room for `n` more fields below a path.

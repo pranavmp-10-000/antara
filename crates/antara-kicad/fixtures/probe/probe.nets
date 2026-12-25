@@ -1,0 +1,89 @@
+/A{slash}B	X41.1 X41.2
+/BUS11	X61.2 X71.1
+/BUS4	X51.1 X71.2
+/BUS7	X51.2 X71.3
+/BUS8	X61.1
+/CROSS1	X25.1
+/MIDLABEL	X22.1
+/O10P1	X10.1
+/O10P2	X10.2
+/O10P3	X10.3
+/O11P1	X11.1
+/O11P2	X11.2
+/O11P3	X11.3
+/O12P1	X12.1
+/O12P2	X12.2
+/O12P3	X12.3
+/O1P1	X1.1
+/O1P2	X1.2
+/O1P3	X1.3
+/O2P1	X2.1
+/O2P2	X2.2
+/O2P3	X2.3
+/O3P1	X3.1
+/O3P2	X3.2
+/O3P3	X3.3
+/O4P1	X4.1
+/O4P2	X4.2
+/O4P3	X4.3
+/O5P1	X5.1
+/O5P2	X5.2
+/O5P3	X5.3
+/O6P1	X6.1
+/O6P2	X6.2
+/O6P3	X6.3
+/O7P1	X7.1
+/O7P2	X7.2
+/O7P3	X7.3
+/O8P1	X8.1
+/O8P2	X8.2
+/O8P3	X8.3
+/O9P1	X9.1
+/O9P2	X9.2
+/O9P3	X9.3
+/TOPSIG	X50.1 X50.2
+/ch{slash}0/CTL.EN	X52.1 X62.1
+/ch{slash}0/CTL.~{RST}	X52.2 X62.2
+/ch{slash}0/SAME	X51.3
+/ch{slash}0/inner	X50.3
+/ch{slash}1/SAME	X61.3
+/ch{slash}1/SIG	X60.1 X60.2
+/ch{slash}1/inner	X60.3
+/loc1	X42.2
+3V3	X34.3 X40.3
+AA	X41.3 X42.1 X42.3
+Net-(U1A-IN)	U1.1 U1.5
+Net-(X30-IN{slash}OUT)	X30.2 X31.1
+Net-(X32-Pad3)	X32.3 X33.3
+SAME	X40.1 X40.2
+VHID	U1.8 X34.1
+unconnected-(X20-A-Pad1)	X20.1
+unconnected-(X20-IN{slash}OUT-Pad2)	X20.2
+unconnected-(X20-Pad3)	X20.3
+unconnected-(X21-A-Pad1)	X21.1
+unconnected-(X21-IN{slash}OUT-Pad2)	X21.2
+unconnected-(X21-Pad3)	X21.3
+unconnected-(X22-IN{slash}OUT-Pad2)	X22.2
+unconnected-(X22-Pad3)	X22.3
+unconnected-(X23-A-Pad1)	X23.1
+unconnected-(X23-IN{slash}OUT-Pad2)	X23.2
+unconnected-(X23-Pad3)	X23.3
+unconnected-(X25-IN{slash}OUT-Pad2)	X25.2
+unconnected-(X25-Pad3)	X25.3
+unconnected-(X30-A-Pad1)	X30.1
+unconnected-(X30-Pad3)	X30.3
+unconnected-(X31-IN{slash}OUT-Pad2)	X31.2
+unconnected-(X31-Pad3)	X31.3
+unconnected-(X32-A-Pad1)	X32.1
+unconnected-(X32-IN{slash}OUT-Pad2)	X32.2
+unconnected-(X33-A-Pad1)	X33.1
+unconnected-(X33-IN{slash}OUT-Pad2)	X33.2
+unconnected-(X34-IN{slash}OUT-Pad2)	X34.2
+unconnected-(X43-A-Pad1)	X43.1
+unconnected-(X43-IN{slash}OUT-Pad2)	X43.2
+unconnected-(X43-Pad3)	X43.3
+unconnected-(X52-Pad3)	X52.3
+unconnected-(X62-Pad3)	X62.3
+unconnected-(X70-A-Pad1)	X70.1
+unconnected-(X70-IN{slash}OUT-Pad2)	X70.2
+unconnected-(X70-Pad3)	X70.3

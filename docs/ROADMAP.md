@@ -7,8 +7,8 @@ Antara is built in ten phases after the skeleton. Each one ends with something y
 | 0. Skeleton | Building binary, CI, branch rules | Rust | Done |
 | 1. Local history | Commit, branch and restore any file | Rust | Built |
 | 2. Large files | Deduplicated storage, packs, benchmark | Rust, Git LFS | Built |
-| 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | Next |
-| 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | |
+| 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | Built |
+| 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | Next |
 | 5. SolidCraft diff | Parameter and feature diff | SolidCraft | |
 | 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | |
 | 7. KiCad merge | Object-level merge and `resolve` | KiCad 8+ | |
@@ -62,6 +62,8 @@ antara fsck
 - You review the diffs of 20 real commits and judge them correct.
 - The derived netlist matches `kicad-cli sch export netlist` on every fixture.
 - Every fixture survives parse and write unchanged, including tokens Antara does not know.
+
+`scripts/netlists.sh <root.kicad_sch>` makes the second check on any other design.
 
 ## Phase 4: Board diff and history
 
@@ -133,13 +135,15 @@ Checks made on 2026-12-25 changed some details of the [design](design.md):
 - **Blob records.** A blob stores the BLAKE3 of the whole file beside its chunk list, so that content can be compared even if chunking changes later. It does not store a detected format: the same bytes under two names must be one blob, so the format comes from the path when it is needed.
 - **`gc` keeps unreachable objects** unless it is told to `--prune`, because there is no other way back to a deleted branch yet.
 - **KiCad chunks do not snap to items.** The design wants chunk boundaries at top-level S-expression items. Plain content-defined cuts met the phase 2 gate, so the store stays free of format knowledge.
+- **Own KiCad parser.** `kiutils_sexpr` 0.1.1 and `kiutils_kicad` 0.3.0 read all 184 schematics and boards of the test corpus. Their lossless output is the saved input, though, so it proves nothing about the tree, they read the escape `\n` as the letter `n`, and they copy every token. Antara's parser keeps positions only and writes files back from the tree.
+- **Drivers see whole snapshots.** A net runs through every sheet of a design, so a driver compares two states of all files, not two versions of one.
+- **`diff` compares `HEAD` with the working copy**, staged or not. `--staged` compares `HEAD` with the index.
 - **SolidCraft backups.** Saving leaves a `.bak` file, so it joins the default ignores.
 
 ## Open decisions
 
 | Decision | Needed by | Current lean |
 | --- | --- | --- |
-| Use the `kiutils_kicad` crate or write a parser | Phase 3 | Test the crate on the fixtures first; it promises lossless round trips |
 | Merge a schematic and its board as one unit or two | Phase 7 | Two files, plus a sync check |
 | Whether joint offsets count as linked | Phase 8 | Only when the face disappears or its producer changes |
 | Run validation locally or only in CI | Phase 7 | Locally, with a flag to skip |

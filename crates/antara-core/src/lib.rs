@@ -4,11 +4,14 @@
 //! See `docs/ROADMAP.md` for what lands here and when.
 
 pub mod cbor;
+pub mod change;
 mod chunk;
+pub mod driver;
 mod error;
 pub mod fsutil;
 mod hash;
 mod index;
+pub mod model;
 pub mod object;
 mod pack;
 pub mod refs;

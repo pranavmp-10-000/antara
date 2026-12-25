@@ -225,7 +225,7 @@ fn log_show_and_revisions() {
     assert!(order.is_sorted() && order[0].is_some(), "{log}");
     let only = s.ok(&["log", "f2"]);
     assert!(only.contains("change 2") && !only.contains("change 1"));
-    assert!(s.ok(&["show", "HEAD~1"]).ends_with("A f2\n"));
+    assert!(s.ok(&["show", "HEAD~1"]).contains("\nA f2\n"));
     let hash = log.split_whitespace().nth(1).unwrap();
     assert_eq!(s.ok(&["show", &hash[..8]]), s.ok(&["show"]));
     s.fails(&["show", "HEAD~3"]);

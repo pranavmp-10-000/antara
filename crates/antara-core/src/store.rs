@@ -2,33 +2,43 @@
 //!
 //! An object is either loose, in a file `objects/<2 hex>/<62 hex>` of its own,
 //! or in a pack (see `pack.rs`). A loose file has one byte for the type, one
-//! for the encoding (0 = raw, 1 = zstd; 2 and 3 are the same after `gc` has made
-//! them as small as it can: 2 = zstd, 3 = raw), the length as `u64` little-endian, then the data. Files appear by rename, so a crash never leaves a partial
-//! object.
+//! for the encoding, the length as `u64` little-endian, then the data. Files
+//! appear by rename, so a crash never leaves a partial object.
+//!
+//! | Encoding | Data |
+//! | --- | --- |
+//! | 0 | the content |
+//! | 1 | zstd |
+//! | 2, 3 | like 1 and 0, compressed as well as possible by a `gc` that did not know 4 |
+//! | 4 | address of a base, then a zstd frame that continues from the content of the base |
+//! | 5 | like 0, where `gc` found no form that is smaller |
+//! | 6 | a slice of a group, only in packs |
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
+use crate::gc::Recent;
 use crate::object::{Blob, Commit, Kind, Tree};
-use crate::pack::{Pack, PackWriter, Stored};
-use crate::{Error, Hash, Result, chunk, fsutil};
+use crate::pack::{MAX_PACK, Pack, PackWriter, Stored};
+use crate::{Error, Hash, Result, chunk, delta, fsutil};
 
 const HEADER: usize = 10;
-const RAW: u8 = 0;
-const ZSTD: u8 = 1;
-const ZSTD_BEST: u8 = 2;
-const RAW_BEST: u8 = 3;
+pub(crate) const RAW: u8 = 0;
+pub(crate) const ZSTD: u8 = 1;
+pub(crate) const ZSTD_BEST: u8 = 2;
+pub(crate) const RAW_BEST: u8 = 3;
+pub(crate) const DELTA: u8 = 4;
+pub(crate) const RAW_FINAL: u8 = 5;
+pub(crate) const SLICE: u8 = 6;
 /// Level for new objects: fast.
 const LEVEL: i32 = 3;
-/// Level for `gc`: small. Reading is as fast as at any other level.
-const BEST_LEVEL: i32 = 19;
-/// `gc` does not touch a finished pack of at least this size.
-const SETTLED: u64 = 32 * 1024 * 1024;
-/// Objects that `gc` holds in memory at a time; each is at most about 1 MB.
-const GC_BATCH: usize = 128;
+/// Bases kept in memory: neighbouring chunks often share one.
+const BASES: usize = 64 * 1024 * 1024;
+/// Records read to get at one object. `gc` needs far fewer; damaged or hostile
+/// stores could go on for ever.
+const MAX_READS: usize = 1000;
 
 /// A batch at least this large, in objects or bytes, becomes a pack: one file
 /// to sync instead of many.
@@ -37,14 +47,18 @@ const PACK_BYTES: usize = 4 * 1024 * 1024;
 
 /// The object store of one repository.
 pub struct Store {
-    objects: PathBuf,
-    packs: PathBuf,
-    tmp: PathBuf,
+    pub(crate) objects: PathBuf,
+    pub(crate) packs: PathBuf,
+    pub(crate) tmp: PathBuf,
     /// Open packs; `None` until first needed.
     open: RwLock<Option<Packs>>,
+    bases: Mutex<Recent>,
 }
 
 type Packs = Arc<Vec<Arc<Pack>>>;
+
+/// A stored copy of an object, and the pack it is in.
+type Copy = (Stored, Option<Arc<Pack>>);
 
 /// What [`Store::gc`] did.
 #[derive(Debug, Default)]
@@ -69,10 +83,11 @@ impl Store {
             packs,
             tmp,
             open,
+            bases: Mutex::new(Recent::new(BASES)),
         }
     }
 
-    fn path(&self, hash: &Hash) -> PathBuf {
+    pub(crate) fn path(&self, hash: &Hash) -> PathBuf {
         let hex = hash.to_string();
         self.objects.join(&hex[..2]).join(&hex[2..])
     }
@@ -82,7 +97,7 @@ impl Store {
         open.map_or_else(|| self.reload(), Ok)
     }
 
-    fn reload(&self) -> Result<Packs> {
+    pub(crate) fn reload(&self) -> Result<Packs> {
         let mut packs = Vec::new();
         for path in self.pack_files("pack")? {
             match Pack::open(&path) {
@@ -99,7 +114,7 @@ impl Store {
         Ok(packs)
     }
 
-    fn pack_files(&self, extension: &str) -> Result<Vec<PathBuf>> {
+    pub(crate) fn pack_files(&self, extension: &str) -> Result<Vec<PathBuf>> {
         if !self.packs.is_dir() {
             return Ok(vec![]);
         }
@@ -117,13 +132,15 @@ impl Store {
     }
 
     /// Every copy of an object: usually one, two after an interrupted `gc`.
-    fn copies(&self, packs: &Packs, hash: &Hash) -> Vec<Result<Stored>> {
-        let mut out: Vec<_> = packs
-            .iter()
-            .filter_map(|p| p.read(hash).transpose())
-            .collect();
-        out.extend(self.read_loose(hash).transpose());
-        out
+    fn copies(&self, packs: &Packs, hash: &Hash) -> Vec<Result<Copy>> {
+        let packed = packs.iter().filter_map(|p| {
+            let copy = p.read(hash).transpose()?;
+            Some(copy.map(|copy| (copy, Some(p.clone()))))
+        });
+        let loose = self.read_loose(hash).transpose();
+        packed
+            .chain(loose.map(|copy| copy.map(|copy| (copy, None))))
+            .collect()
     }
 
     fn read_loose(&self, hash: &Hash) -> Result<Option<Stored>> {
@@ -152,7 +169,7 @@ impl Store {
             let copies = self.copies(&packs, hash).into_iter().flatten();
             copies
                 .into_iter()
-                .find_map(|object| Kind::from_byte(object.kind))
+                .find_map(|(object, _)| Kind::from_byte(object.kind))
         };
         // Like `find`, look again before saying that it is missing.
         kind(self.packs().ok()?).or_else(|| kind(self.reload().ok()?))
@@ -161,35 +178,202 @@ impl Store {
     /// Finds and verifies an object; any undamaged copy will do. `gc` moves
     /// objects while others read, so a miss is only final after looking at a
     /// fresh list of packs.
-    fn find(&self, hash: &Hash) -> Result<(Stored, Kind, Vec<u8>)> {
+    pub(crate) fn find(&self, hash: &Hash) -> Result<(Stored, Kind, Arc<Vec<u8>>)> {
+        self.load(&self.packs()?, hash, &mut Way::default())
+            .or_else(|_| self.load(&self.reload()?, hash, &mut Way::default()))
+    }
+
+    /// Reads an object and the bases it needs. `way` holds the objects that
+    /// need this one.
+    fn load(
+        &self,
+        packs: &Packs,
+        hash: &Hash,
+        way: &mut Way,
+    ) -> Result<(Stored, Kind, Arc<Vec<u8>>)> {
+        way.reads += 1;
+        // After an interrupted `gc`, two objects can have copies that need
+        // each other. Then another copy of one of them is whole.
+        if way.reads > MAX_READS || way.above.contains(hash) {
+            return Err(Error::Corrupt(format!(
+                "object {hash} cannot be put together"
+            )));
+        }
         let mut first = None;
-        for fresh in [false, true] {
-            let packs = if fresh { self.reload()? } else { self.packs()? };
-            for copy in self.copies(&packs, hash) {
-                let read = copy.and_then(|c| decode(hash, &c).map(|(kind, data)| (c, kind, data)));
-                match read {
-                    Ok(found) => return Ok(found),
-                    Err(e) => first = first.or(Some(e)),
-                }
+        for copy in self.copies(packs, hash) {
+            let read = copy.and_then(|(copy, pack)| {
+                way.above.push(*hash);
+                let found = self.unpack(packs, hash, &copy, pack.as_deref(), way);
+                way.above.pop();
+                found.map(|(kind, content)| (copy, kind, Arc::new(content)))
+            });
+            match read {
+                Ok(found) => return Ok(found),
+                Err(e) => first = first.or(Some(e)),
             }
         }
         Err(first.unwrap_or_else(|| Error::NotFound(format!("object {hash} is missing"))))
     }
 
+    /// Content of an object that another one is based on.
+    fn base(&self, packs: &Packs, hash: &Hash, way: &mut Way) -> Result<Arc<Vec<u8>>> {
+        let recent = || self.bases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(content) = recent().get(hash) {
+            return Ok(content);
+        }
+        let content = self.load(packs, hash, way)?.2;
+        recent().add(*hash, content.clone());
+        Ok(content)
+    }
+
+    /// Unpacks one copy of an object and verifies it.
+    fn unpack(
+        &self,
+        packs: &Packs,
+        hash: &Hash,
+        copy: &Stored,
+        pack: Option<&Pack>,
+        way: &mut Way,
+    ) -> Result<(Kind, Vec<u8>)> {
+        let bad = |why: &str| Error::Corrupt(format!("object {hash}: {why}"));
+        let content = match (copy.encoding, pack) {
+            (RAW | RAW_BEST | RAW_FINAL, _) => copy.data.clone(),
+            (ZSTD | ZSTD_BEST, _) => {
+                delta::decompress(&copy.data, &[], copy.len).map_err(|_| bad("damaged data"))?
+            }
+            (DELTA, _) => {
+                let (base, data) = copy
+                    .data
+                    .split_first_chunk()
+                    .ok_or_else(|| bad("truncated"))?;
+                let base = self.base(packs, &Hash(*base), way)?;
+                delta::decompress(data, &base, copy.len).map_err(|_| bad("damaged data"))?
+            }
+            (SLICE, Some(pack)) => {
+                let ([offset, start], []) = copy.data.as_chunks::<8>() else {
+                    return Err(bad("truncated"));
+                };
+                let group = self.group(pack, u64::from_le_bytes(*offset))?;
+                let start = u64::from_le_bytes(*start);
+                let end = start
+                    .checked_add(copy.len)
+                    .filter(|end| *end <= group.len() as u64);
+                let end = end.ok_or_else(|| bad("not inside its group"))?;
+                group[start as usize..end as usize].to_vec()
+            }
+            _ => return Err(bad("unknown encoding")),
+        };
+        if content.len() as u64 != copy.len {
+            return Err(bad("wrong length"));
+        }
+        let kind = Kind::from_byte(copy.kind).ok_or_else(|| bad("unknown type"))?;
+        if kind.hash(&content) != *hash {
+            return Err(bad("content does not match its hash"));
+        }
+        Ok((kind, content))
+    }
+
+    /// Content of a group in a pack.
+    fn group(&self, pack: &Pack, offset: u64) -> Result<Arc<Vec<u8>>> {
+        let gone = || Error::NotFound(format!("{} is gone", pack.path.display()));
+        let (hash, len, stored) = pack.group(offset)?.ok_or_else(gone)?;
+        // Kept by its place, not by its address: a good copy in another pack
+        // says nothing about this one.
+        let place = blake3::Hasher::new_derive_key("antara cache v1 group")
+            .update(pack.path.as_os_str().as_encoded_bytes())
+            .update(&offset.to_le_bytes())
+            .finalize();
+        let place = Hash(*place.as_bytes());
+        let recent = || self.bases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(content) = recent().get(&place) {
+            return Ok(content);
+        }
+        let bad = || Error::Corrupt(format!("{}: group {hash} is damaged", pack.path.display()));
+
+        let data = pack.group_data(offset, stored)?.ok_or_else(gone)?;
+        let content = delta::decompress(&data, &[], len).map_err(|_| bad())?;
+        if group_hash(&content) != hash {
+            return Err(bad());
+        }
+        let content = Arc::new(content);
+        recent().add(place, content.clone());
+        Ok(content)
+    }
+
+    /// Whether the copy of an object in this pack is good.
+    pub(crate) fn is_good(&self, hash: &Hash, pack: &Pack) -> Result<bool> {
+        let Some(copy) = pack.read(hash)? else {
+            return Ok(false);
+        };
+        let mut way = Way {
+            above: vec![*hash],
+            reads: 0,
+        };
+        Ok(self
+            .unpack(&self.packs()?, hash, &copy, Some(pack), &mut way)
+            .is_ok())
+    }
+
     /// What is wrong with the copies of an object, even if another is good.
     pub(crate) fn damage(&self, hash: &Hash) -> Result<Vec<Error>> {
-        let check = |copy: Result<Stored>| copy.and_then(|c| decode(hash, &c)).err();
+        let packs = self.packs()?;
+        let check = |copy: Result<Copy>| {
+            let mut way = Way {
+                above: vec![*hash],
+                reads: 0,
+            };
+            copy.and_then(|(copy, pack)| {
+                self.unpack(&packs, hash, &copy, pack.as_deref(), &mut way)
+            })
+            .err()
+        };
         Ok(self
-            .copies(&self.packs()?, hash)
+            .copies(&packs, hash)
             .into_iter()
             .filter_map(check)
             .collect())
     }
 
-    /// Whether a blob and all its chunks are present.
+    /// Whether a blob and all its chunks are present, with all that they are
+    /// based on. Does not verify them.
     pub(crate) fn has_file(&self, hash: &Hash) -> bool {
-        self.blob(hash)
-            .is_ok_and(|blob| blob.chunks.iter().all(|c| self.has(c)))
+        let Ok(packs) = self.packs() else {
+            return false;
+        };
+        let mut known = HashSet::new();
+        self.blob(hash).is_ok_and(|blob| {
+            blob.chunks
+                .iter()
+                .all(|c| self.has_whole(&packs, c, &mut known, &mut vec![]))
+        })
+    }
+
+    /// Whether an object and its bases are present. `known` holds those that
+    /// are, `above` those that need this one.
+    fn has_whole(
+        &self,
+        packs: &Packs,
+        hash: &Hash,
+        known: &mut HashSet<Hash>,
+        above: &mut Vec<Hash>,
+    ) -> bool {
+        if known.contains(hash) || self.path(hash).is_file() {
+            return true;
+        }
+        if above.contains(hash) || above.len() > MAX_READS {
+            return false;
+        }
+        above.push(*hash);
+        let whole = packs.iter().any(|pack| match pack.base(hash, DELTA) {
+            Ok(Some(None)) => true,
+            Ok(Some(Some(base))) => self.has_whole(packs, &base, known, above),
+            _ => false,
+        });
+        above.pop();
+        if whole {
+            known.insert(*hash);
+        }
+        whole
     }
 
     /// Number of pack files.
@@ -230,7 +414,7 @@ impl Store {
     /// Reads an object of any type and verifies it against its address.
     pub fn read(&self, hash: &Hash) -> Result<(Kind, Vec<u8>)> {
         let (_, kind, data) = self.find(hash)?;
-        Ok((kind, data))
+        Ok((kind, Arc::unwrap_or_clone(data)))
     }
 
     /// Reads and verifies an object that must have the given type.
@@ -273,7 +457,7 @@ impl Store {
         Ok(out)
     }
 
-    fn list_loose(&self) -> Result<Vec<Hash>> {
+    pub(crate) fn list_loose(&self) -> Result<Vec<Hash>> {
         let mut out = Vec::new();
         for dir in read_dir(&self.objects)? {
             // Other files, such as `.DS_Store`, are not ours; skip them.
@@ -287,6 +471,18 @@ impl Store {
                 .map(|f| f.file_name().to_string_lossy().into_owned());
             out.extend(names.filter_map(|name| format!("{prefix}{name}").parse::<Hash>().ok()));
         }
+        Ok(out)
+    }
+
+    /// Lists every stored address once, neighbours in a pack together, which is
+    /// the quickest order to read them all in.
+    pub(crate) fn list_in_place(&self) -> Result<Vec<Hash>> {
+        let mut out = self.list_loose()?;
+        for pack in self.reload()?.iter() {
+            out.extend(pack.in_place());
+        }
+        let mut seen = HashSet::new();
+        out.retain(|hash| seen.insert(*hash));
         Ok(out)
     }
 
@@ -321,7 +517,7 @@ impl Store {
     }
 
     /// Total size of all objects on disk, in bytes.
-    fn disk_size(&self) -> Result<u64> {
+    pub(crate) fn disk_size(&self) -> Result<u64> {
         let loose = self.list_loose()?.iter().map(|h| self.path(h)).collect();
         let files = [loose, self.pack_files("pack")?, self.pack_files("idx")?].concat();
         Ok(files
@@ -329,118 +525,6 @@ impl Store {
             .filter_map(|p| p.metadata().ok())
             .map(|m| m.len())
             .sum())
-    }
-
-    /// Moves every object that `keep` accepts into new packs and deletes the
-    /// rest. The caller holds the repository lock.
-    pub(crate) fn gc(&self, keep: impl Fn(&Hash) -> bool) -> Result<Gc> {
-        let mut gc = Gc {
-            before: self.disk_size()?,
-            ..Gc::default()
-        };
-        let loose: HashSet<Hash> = self.list_loose()?.into_iter().collect();
-        // An unreadable pack may still hold something worth rescuing.
-        let paths = self.pack_files("pack")?;
-        let packs = paths
-            .iter()
-            .map(|p| Pack::open(p))
-            .collect::<Result<Vec<_>>>()?;
-        // Large packs that are as good as they can be stay as they are.
-        let mut settled = HashSet::new();
-        let mut stay: HashSet<PathBuf> = HashSet::new();
-        for (n, pack) in packs.iter().enumerate() {
-            let elsewhere = |hash: &Hash| {
-                loose.contains(hash) || packs.iter().enumerate().any(|(m, p)| m != n && p.has(hash))
-            };
-            if pack.size() < SETTLED
-                || pack.scanned
-                || !pack.hashes().all(|h| keep(&h) && !settled.contains(&h))
-                || !pack.all_encoded(&[ZSTD_BEST, RAW_BEST])?
-            {
-                continue;
-            }
-            // Before another copy goes, this one must be good.
-            let good = |h: &Hash| {
-                let copy = pack.read(h).ok().flatten();
-                copy.is_some_and(|c| decode(h, &c).is_ok())
-            };
-            if pack.hashes().filter(elsewhere).all(|h| good(&h)) {
-                settled.extend(pack.hashes());
-                stay.extend([pack.path.clone(), pack.path.with_extension("idx")]);
-            }
-        }
-        let mut old = [paths, self.pack_files("idx")?].concat();
-        old.retain(|path| !stay.contains(path));
-        let mut writer = PackWriter::new(&self.packs, &self.tmp);
-        let mut kept = self.list()?;
-        let all = kept.len();
-        kept.retain(|hash| keep(hash));
-        gc.kept = kept.len();
-        gc.removed = all - kept.len();
-        kept.retain(|hash| !settled.contains(hash));
-        for batch in kept.chunks(GC_BATCH) {
-            for (hash, object) in batch.iter().zip(self.repack(batch)?) {
-                writer.put(hash, &object)?;
-            }
-        }
-        writer.finish()?;
-
-        // Everything is safe in the new packs, so the old copies can go.
-        let new: HashSet<PathBuf> = writer
-            .done
-            .iter()
-            .flat_map(|p| [p.clone(), p.with_extension("idx")])
-            .collect();
-        let loose = loose.iter().map(|h| self.path(h));
-        for path in old.into_iter().filter(|p| !new.contains(p)).chain(loose) {
-            fs::remove_file(&path).map_err(Error::io(&path))?;
-        }
-        for dir in read_dir(&self.objects)? {
-            let _ = fs::remove_dir(dir.path());
-        }
-        self.reload()?;
-        gc.after = self.disk_size()?;
-        Ok(gc)
-    }
-    /// Reads and verifies objects and compresses them as well as possible,
-    /// on all processors.
-    fn repack(&self, hashes: &[Hash]) -> Result<Vec<Stored>> {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let share = hashes.len().div_ceil(threads).max(1);
-        std::thread::scope(|scope| {
-            let work = |part| move || self.repack_part(part);
-            let running: Vec<_> = hashes.chunks(share).map(|p| scope.spawn(work(p))).collect();
-            let mut out = Vec::with_capacity(hashes.len());
-            for thread in running {
-                let failed = |_| Error::Invalid("a gc thread stopped unexpectedly".into());
-                out.extend(thread.join().map_err(failed)??);
-            }
-            Ok(out)
-        })
-    }
-
-    fn repack_part(&self, hashes: &[Hash]) -> Result<Vec<Stored>> {
-        let mut compressor = zstd::bulk::Compressor::new(BEST_LEVEL).map_err(zstd_error)?;
-        let mut out = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            // Verifies it too: the original is about to be deleted.
-            let (mut object, _, content) = self.find(hash)?;
-            if matches!(object.encoding, RAW | ZSTD) {
-                let packed = compressor.compress(&content).map_err(zstd_error)?;
-                if packed.len() < object.data.len() {
-                    object.data = packed;
-                    object.encoding = ZSTD_BEST;
-                } else {
-                    object.encoding = if object.encoding == ZSTD {
-                        ZSTD_BEST
-                    } else {
-                        RAW_BEST
-                    };
-                }
-            }
-            out.push(object);
-        }
-        Ok(out)
     }
 }
 
@@ -468,11 +552,13 @@ impl Batch<'_> {
         self.held.push((hash, object));
         if self.held.len() >= PACK_OBJECTS || self.bytes >= PACK_BYTES {
             let store = self.store;
-
             let new = || PackWriter::new(&store.packs, &store.tmp);
             let packs = self.packs.get_or_insert_with(new);
             for (hash, object) in self.held.drain(..) {
                 packs.put(&hash, &object)?;
+            }
+            if packs.size() >= MAX_PACK {
+                packs.finish()?;
             }
             self.bytes = 0;
         }
@@ -506,7 +592,7 @@ impl Batch<'_> {
     }
 }
 
-fn zstd_error(e: std::io::Error) -> Error {
+pub(crate) fn zstd_error(e: std::io::Error) -> Error {
     Error::Invalid(format!("zstd: {e}"))
 }
 
@@ -525,32 +611,21 @@ fn encode(kind: Kind, bytes: &[u8]) -> Result<Stored> {
     })
 }
 
-/// Unpacks an object and verifies it against its address.
-fn decode(hash: &Hash, object: &Stored) -> Result<(Kind, Vec<u8>)> {
-    let bad = |why: &str| Error::Corrupt(format!("object {hash}: {why}"));
-    let kind = Kind::from_byte(object.kind).ok_or_else(|| bad("unknown type"))?;
-    let data = match object.encoding {
-        RAW | RAW_BEST => object.data.clone(),
-        ZSTD | ZSTD_BEST => {
-            // Grow as data arrives, and never past the declared length.
-            let mut data = Vec::new();
-            zstd::stream::read::Decoder::with_buffer(object.data.as_slice())
-                .and_then(|d| d.take(object.len.saturating_add(1)).read_to_end(&mut data))
-                .map_err(|_| bad("damaged data"))?;
-            data
-        }
-        _ => return Err(bad("unknown encoding")),
-    };
-    if data.len() as u64 != object.len {
-        return Err(bad("wrong length"));
-    }
-    if kind.hash(&data) != *hash {
-        return Err(bad("content does not match its hash"));
-    }
-    Ok((kind, data))
+/// The objects on the way to a base, and how many were read so far.
+#[derive(Default)]
+struct Way {
+    above: Vec<Hash>,
+    reads: usize,
 }
 
-fn read_dir(dir: &Path) -> Result<Vec<fs::DirEntry>> {
+/// Address of a group. A domain of its own keeps it from ever being taken for
+/// an object.
+pub(crate) fn group_hash(content: &[u8]) -> Hash {
+    let mut hasher = blake3::Hasher::new_derive_key("antara pack v1 group");
+    Hash(*hasher.update(content).finalize().as_bytes())
+}
+
+pub(crate) fn read_dir(dir: &Path) -> Result<Vec<fs::DirEntry>> {
     fs::read_dir(dir)
         .and_then(Iterator::collect)
         .map_err(Error::io(dir))

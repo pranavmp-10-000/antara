@@ -393,12 +393,14 @@ fn commit_refuses_files_with_missing_chunks() {
 #[test]
 fn the_first_change_upgrades_an_old_repository() {
     let s = Sandbox::new();
-    s.write(".antara/format", "1");
-    s.ok(&["status"]);
-    s.write("a", "1");
-    s.commit("first");
-    assert_eq!(s.read(".antara/format"), b"2");
-    s.write(".antara/format", "3");
+    for old in ["1", "2"] {
+        s.write(".antara/format", old);
+        s.ok(&["status"]);
+        s.write("a", old);
+        s.commit("next");
+        assert_eq!(s.read(".antara/format"), b"3");
+    }
+    s.write(".antara/format", "4");
     assert!(s.fails(&["status"]).contains("update Antara"));
 }
 
@@ -438,4 +440,95 @@ fn raw_diff_shows_a_new_mode_beside_new_content() {
         diff.starts_with("a: mode changed\n--- a/a\n") && diff.contains("+2"),
         "{diff}"
     );
+}
+
+/// Lines that never repeat, like coordinates in a design file.
+fn design(seed: u64, lines: usize) -> Vec<u8> {
+    let numbers = noise(seed, lines * 4);
+    let line = |n: &[u8]| {
+        format!(
+            "(at {}.{} {})\n",
+            n[0],
+            n[1],
+            u16::from_le_bytes([n[2], n[3]])
+        )
+    };
+    numbers
+        .chunks(4)
+        .flat_map(|n| line(n).into_bytes())
+        .collect()
+}
+
+#[test]
+fn gc_stores_old_versions_as_differences() {
+    let s = Sandbox::new();
+    let mut content = design(1, 60_000);
+    let mut all = Vec::new();
+    for n in 0..30 {
+        content.splice(n * 30_000..n * 30_000 + 3, *b"new");
+        // Under another name now and then, as in a folder for each revision.
+        s.write(&format!("rev{}/board", n / 10), &content);
+        s.commit(&format!("{n}"));
+        all.push(content.clone());
+    }
+    s.ok(&["gc"]);
+    let size = store_size(&s);
+    assert!(size < all[0].len() as u64 * 2 / 3, "{size}");
+    // The pack can be read without its index, groups and all.
+    std::fs::remove_file(packs(&s, "idx").remove(0)).unwrap();
+    for (n, content) in all.iter().enumerate().step_by(7) {
+        s.ok(&["restore", "-s", &format!("HEAD~{}", 29 - n), "."]);
+        assert!(s.read(&format!("rev{}/board", n / 10)) == *content, "{n}");
+    }
+    s.ok(&["gc"]);
+    assert_eq!(store_size(&s), size);
+    s.ok(&["fsck"]);
+}
+
+/// The newest version is the base of the others, and it goes.
+#[test]
+fn prune_can_remove_a_base() {
+    let s = Sandbox::new();
+    let mut content = design(1, 40_000);
+    s.write("board", &content);
+    s.commit("first");
+    let first = content.clone();
+    s.ok(&["switch", "-c", "gone"]);
+    content.splice(500_000..500_003, *b"new");
+    s.write("board", &content);
+    s.commit("second");
+    s.ok(&["switch", "main"]);
+    s.ok(&["gc"]);
+    s.ok(&["branch", "-D", "gone"]);
+    assert!(!s.ok(&["gc", "--prune"]).contains(" 0 deleted"));
+    assert!(s.ok(&["fsck"]).contains(" 0 unreachable"));
+    std::fs::remove_file(s.path("board")).unwrap();
+    s.ok(&["restore", "."]);
+    assert!(s.read("board") == first);
+}
+
+/// A finished pack stays, and new versions build on what is in it.
+#[test]
+fn differences_to_a_finished_pack() {
+    let s = Sandbox::new();
+    s.write("large", noise(1, 40_000_000));
+    let mut content = design(1, 40_000);
+    s.write("board", &content);
+    s.commit("first");
+    s.ok(&["gc"]);
+    let first = packs(&s, "pack").remove(0);
+    let before = store_size(&s);
+    for n in 0..5 {
+        content.splice(n * 90_000..n * 90_000 + 3, *b"new");
+        s.write("board", &content);
+        s.commit("next");
+        s.ok(&["gc"]);
+    }
+    assert!(first.exists());
+    let grown = store_size(&s) - before;
+    assert!(grown < 10_000, "{grown}");
+    s.ok(&["fsck"]);
+    s.ok(&["restore", "-s", "HEAD~5", "."]);
+    s.ok(&["restore", "."]);
+    assert!(s.read("board") == content);
 }

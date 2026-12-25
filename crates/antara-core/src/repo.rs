@@ -1,11 +1,12 @@
 //! A repository: history, staged state and working copy together.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::gc::Plan;
 use crate::index::{Clock, Stat, is_under, under};
 use crate::object::{Commit, Kind, Mode, Tree, TreeEntry};
 use crate::refs::{Head, Refs, check_name};
@@ -17,9 +18,10 @@ use crate::{Error, Hash, Index, IndexEntry, REPO_DIR, Result, fsutil};
 pub const DEFAULT_BRANCH: &str = "main";
 
 /// Layout version of the repository directory. 1 had neither packs nor
-/// compression; it is still read, and the first change makes it 2.
-const FORMAT: &str = "2";
-const OLD_FORMAT: &str = "1";
+/// compression, 2 no differences between objects. Both are still read, and the
+/// first change makes them 3.
+const FORMAT: &str = "3";
+const OLD_FORMATS: [&str; 2] = ["1", "2"];
 
 /// Limits that stop a hostile tree object from exhausting memory.
 const MAX_ENTRIES: usize = 5_000_000;
@@ -121,7 +123,7 @@ impl Repo {
     fn open(root: &Path) -> Result<Repo> {
         let dir = root.join(REPO_DIR);
         let format = fs::read_to_string(dir.join("format")).map_err(Error::io(&dir))?;
-        if ![FORMAT, OLD_FORMAT].contains(&format.trim_end()) {
+        if format.trim_end() != FORMAT && !OLD_FORMATS.contains(&format.trim_end()) {
             let format = format.trim_end();
             return Err(Error::Invalid(format!(
                 "repository format {format:?}; update Antara"
@@ -146,7 +148,8 @@ impl Repo {
         loop {
             if let Some(lock) = self.try_lock()? {
                 let path = self.dir.join("format");
-                if fsutil::read_optional(&path)?.as_deref() == Some(OLD_FORMAT.as_bytes()) {
+                let format = fsutil::read_optional(&path)?.unwrap_or_default();
+                if OLD_FORMATS.iter().any(|old| old.as_bytes() == format) {
                     // An older Antara must not take what follows for damage.
                     fsutil::write_atomic(&self.dir.join("tmp"), &path, FORMAT.as_bytes())?;
                 }
@@ -856,7 +859,7 @@ impl Repo {
         problems.extend(self.store.check_packs()?);
         let mut report = Fsck::default();
         let mut good = HashSet::new();
-        for hash in self.store.list()? {
+        for hash in self.store.list_in_place()? {
             problems.extend(self.store.damage(&hash)?.iter().map(Error::to_string));
             match self.verify(&hash) {
                 Ok(()) => {
@@ -947,7 +950,7 @@ impl Repo {
     pub fn gc(&self, prune: bool) -> Result<Gc> {
         let _lock = self.lock()?;
         if !prune {
-            let done = self.store.gc(|_| true);
+            let done = self.store.gc(&self.plan(), |_| true);
             self.clean_cache();
             return done;
         }
@@ -976,9 +979,50 @@ impl Repo {
                 todo.extend(self.links(&hash, kind)?);
             }
         }
-        let done = self.store.gc(|hash| reached.contains(hash));
+        let done = self.store.gc(&self.plan(), |hash| reached.contains(hash));
         self.clean_cache();
         done
+    }
+
+    /// Puts all objects that something leads to in order, from the newest to
+    /// the oldest, and finds the neighbours of each in other versions of the
+    /// same file. What cannot be read is left out; `gc` deals with it.
+    fn plan(&self) -> Plan {
+        let mut walk = Walk {
+            store: &self.store,
+            plan: Plan::default(),
+            seen: HashSet::new(),
+            last: HashMap::new(),
+        };
+        for (path, entry) in self.index().map(|i| i.entries).unwrap_or_default() {
+            walk.blob(&path, &entry.hash);
+        }
+        let mut starts: Vec<Hash> = self.head_commit().ok().flatten().into_iter().collect();
+        starts.extend(
+            self.refs
+                .branches()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, h)| h),
+        );
+        let mut commits: HashMap<Hash, Commit> = HashMap::new();
+        while let Some(hash) = starts.pop() {
+            if !commits.contains_key(&hash)
+                && let Ok(commit) = self.store.commit(&hash)
+            {
+                starts.extend(&commit.parents);
+                commits.insert(hash, commit);
+            }
+        }
+        let mut commits: Vec<(Hash, Commit)> = commits.into_iter().collect();
+        commits.sort_by_key(|(hash, commit)| (std::cmp::Reverse(commit.time), *hash));
+        walk.plan
+            .order
+            .extend(commits.iter().map(|(hash, _)| *hash));
+        for (_, commit) in commits {
+            walk.tree("", &commit.tree, 0);
+        }
+        walk.plan
     }
 
     /// The files of a commit; no commit has no files.
@@ -1134,6 +1178,103 @@ impl Repo {
             kind => self.links(hash, kind).map(drop),
         }
     }
+}
+
+/// Goes through the versions of every file, the newest first.
+struct Walk<'a> {
+    store: &'a Store,
+    plan: Plan,
+    seen: HashSet<Hash>,
+    /// The version of each path that was seen last, and its chunks.
+    last: HashMap<String, (Hash, Vec<Hash>)>,
+}
+
+impl Walk<'_> {
+    fn pair(&mut self, a: Hash, b: Hash) {
+        if a != b {
+            for (a, b) in [(a, b), (b, a)] {
+                let near = self.plan.near.entry(a).or_default();
+                if near.len() < 4 && !near.contains(&b) {
+                    near.push(b);
+                }
+            }
+        }
+    }
+
+    /// Notes an object; false if it was there before.
+    fn visit(&mut self, path: &str, hash: &Hash, chunks: Vec<Hash>) -> bool {
+        if !self.seen.insert(*hash) {
+            return false;
+        }
+        self.plan.order.push(*hash);
+        if let Some((newer, _)) = self.last.insert(path.to_owned(), (*hash, chunks)) {
+            self.pair(*hash, newer);
+        }
+        true
+    }
+
+    fn blob(&mut self, path: &str, hash: &Hash) {
+        if self.seen.contains(hash) {
+            return;
+        }
+        let Ok(blob) = self.store.blob(hash) else {
+            return;
+        };
+        let newer = self
+            .last
+            .get(path)
+            .map(|(_, chunks)| chunks.clone())
+            .unwrap_or_default();
+        for (old, new) in align(&blob.chunks, &newer) {
+            self.pair(old, new);
+        }
+        self.visit(path, hash, blob.chunks.clone());
+        for chunk in blob.chunks {
+            if self.seen.insert(chunk) {
+                self.plan.order.push(chunk);
+            }
+        }
+    }
+
+    fn tree(&mut self, path: &str, hash: &Hash, depth: usize) {
+        if depth > MAX_TREE_DEPTH || !self.visit(path, hash, vec![]) {
+            return;
+        }
+        for entry in self.store.tree(hash).map(|t| t.entries).unwrap_or_default() {
+            let path = format!("{path}/{}", entry.name);
+            match entry.mode {
+                Mode::Dir => self.tree(&path, &entry.hash, depth + 1),
+                _ => self.blob(path.trim_start_matches('/'), &entry.hash),
+            }
+        }
+    }
+}
+
+/// For each chunk that only one version has, the ones that took its place in
+/// the other: those as far from the nearest common chunk before and after it.
+fn align(old: &[Hash], new: &[Hash]) -> Vec<(Hash, Hash)> {
+    let place: HashMap<&Hash, usize> = new.iter().enumerate().map(|(n, h)| (h, n)).collect();
+    let mut out = Vec::new();
+    // The ends of both versions count as common.
+    let mut before = (-1, -1);
+    for (n, hash) in old.iter().enumerate() {
+        match place.get(hash) {
+            Some(at) => before = (n as i64, *at as i64),
+            None => out.extend(at(new, before.1 + n as i64 - before.0).map(|new| (*hash, new))),
+        }
+    }
+    let mut after = (old.len() as i64, new.len() as i64);
+    for (n, hash) in old.iter().enumerate().rev() {
+        match place.get(hash) {
+            Some(at) => after = (n as i64, *at as i64),
+            None => out.extend(at(new, after.1 - (after.0 - n as i64)).map(|new| (*hash, new))),
+        }
+    }
+    out
+}
+
+fn at(chunks: &[Hash], n: i64) -> Option<Hash> {
+    usize::try_from(n).ok().and_then(|n| chunks.get(n)).copied()
 }
 
 /// Lists the files that differ between two snapshots, in path order.

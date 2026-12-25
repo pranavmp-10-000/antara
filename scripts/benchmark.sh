@@ -5,10 +5,11 @@
 #
 # Replays up to REVISIONS commits (default 20), spread evenly over those that touch the directory,
 # into the three stores, packs each, and checks that Antara restores every revision byte-exact.
+# GIT_GC=--aggressive makes Git pack as well as it can.
 # Needs git, git-lfs and `antara` (ANTARA=<path>; default: the release build). Works in TMPDIR.
 set -euo pipefail
 
-[[ $# -ge 1 ]] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[[ $# -ge 1 ]] || { sed -n '2,9s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source="$(git -C "$1" rev-parse --absolute-git-dir)"
 dir="${2:-.}"
@@ -85,7 +86,7 @@ add_time antara_gc "$start"
 "$antara" -C "$work/antara" fsck >/dev/null
 for store in git lfs; do
   start=$(seconds)
-  git -C "$work/$store" gc -q --prune=now
+  git -C "$work/$store" gc -q --prune=now ${GIT_GC:-}
   add_time ${store}_gc "$start"
 done
 

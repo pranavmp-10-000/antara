@@ -6,9 +6,11 @@
 pub mod cbor;
 pub mod change;
 mod chunk;
+mod delta;
 pub mod driver;
 mod error;
 pub mod fsutil;
+mod gc;
 mod hash;
 pub mod history;
 mod index;

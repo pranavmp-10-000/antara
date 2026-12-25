@@ -5,12 +5,19 @@
 //! the stored data; integers are little-endian. The file is named after the
 //! BLAKE3 of its content and appears by rename, so a visible pack is complete.
 //!
+//! A record of type 0 is not an object but a group: several objects one after
+//! the other, compressed together because they are alike. Its address is the
+//! BLAKE3 of that, in a domain of its own. The objects follow as slices, whose
+//! data is the offset of the group record and the position in the group. Groups
+//! are not in the index.
+//!
 //! The `.idx` beside it is `ANTINDX1`, then `(address, offset, stored length)`
 //! in ascending order of address, then the BLAKE3 of all of that. It appears
 //! before its pack and disappears after it, so a crash can only leave an index
 //! without a pack, which is ignored. If an index is missing or damaged
 //! anyway, the pack itself is scanned.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -20,6 +27,8 @@ use crate::{Error, Hash, Result, fsutil};
 const PACK_MAGIC: &[u8; 8] = b"ANTPACK1";
 const INDEX_MAGIC: &[u8; 8] = b"ANTINDX1";
 const RECORD: usize = 50;
+/// Type of a group record.
+const GROUP: u8 = 0;
 const ENTRY: usize = 48;
 
 /// Size at which a new pack is started.
@@ -90,24 +99,88 @@ impl Pack {
             .filter_map(|e| Hash::from_slice(&e[..32]))
     }
 
+    /// Addresses in the order of the records.
+    pub fn in_place(&self) -> Vec<Hash> {
+        let mut entries: Vec<_> = self.entries().iter().collect();
+        entries.sort_unstable_by_key(|e| u64_at(*e, 32));
+        entries
+            .into_iter()
+            .filter_map(|e| Hash::from_slice(&e[..32]))
+            .collect()
+    }
+
     /// Size in bytes.
     pub fn size(&self) -> u64 {
         self.len
     }
 
-    /// Whether every record has one of these encodings.
-    pub fn all_encoded(&self, encodings: &[u8]) -> Result<bool> {
+    /// The base of every object, if each is stored whole with one of the
+    /// encodings in `whole` or as a difference, encoding `delta`, whose data
+    /// starts with the base. `None` if one has another encoding.
+    pub fn bases(&self, delta: u8, whole: &[u8]) -> Result<Option<HashMap<Hash, Option<Hash>>>> {
         let mut file = File::open(&self.path).map_err(Error::io(&self.path))?;
+        let mut out = HashMap::new();
         for entry in self.entries() {
+            let Some(hash) = Hash::from_slice(&entry[..32]) else {
+                continue;
+            };
             let mut head = [0; 2];
-            file.seek(SeekFrom::Start(u64_at(entry, 32)))
+            let mut base = [0; 32];
+            let at = u64_at(entry, 32);
+            file.seek(SeekFrom::Start(at))
                 .and_then(|_| file.read_exact(&mut head))
                 .map_err(Error::io(&self.path))?;
-            if !encodings.contains(&head[1]) {
-                return Ok(false);
+            if head[1] == delta {
+                file.seek(SeekFrom::Start(at + RECORD as u64))
+                    .and_then(|_| file.read_exact(&mut base))
+                    .map_err(Error::io(&self.path))?;
+            } else if !whole.contains(&head[1]) {
+                return Ok(None);
             }
+            out.insert(hash, (head[1] == delta).then_some(Hash(base)));
         }
-        Ok(true)
+        Ok(Some(out))
+    }
+
+    /// Address, length and compressed length of the group whose record is at
+    /// `offset`; `None` if `gc` has replaced the pack.
+    pub fn group(&self, offset: u64) -> Result<Option<(Hash, u64, u64)>> {
+        let bad = || Error::Corrupt(format!("{}: group at {offset}", self.path.display()));
+        let Some(head) = self.bytes(offset, RECORD as u64)? else {
+            return Ok(None);
+        };
+        if head[0] != GROUP {
+            return Err(bad());
+        }
+        let hash = Hash::from_slice(&head[18..]).ok_or_else(bad)?;
+        Ok(Some((hash, u64_at(&head, 2), u64_at(&head, 10))))
+    }
+
+    /// Compressed content of the group whose record is at `offset`.
+    pub fn group_data(&self, offset: u64, stored: u64) -> Result<Option<Vec<u8>>> {
+        self.bytes(offset.saturating_add(RECORD as u64), stored)
+    }
+
+    /// Reads part of the file; `None` if the file is gone.
+    fn bytes(&self, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        let end = offset.checked_add(len).filter(|end| *end <= self.len);
+        let size = usize::try_from(len).ok().filter(|_| end.is_some());
+        let size = size.ok_or_else(|| {
+            Error::Corrupt(format!(
+                "{}: a record reaches past the end",
+                self.path.display()
+            ))
+        })?;
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&self.path)(e)),
+        };
+        let mut data = vec![0; size];
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut data))
+            .map_err(Error::io(&self.path))?;
+        Ok(Some(data))
     }
 
     /// Reads an object without verifying it; `None` if it is not here, or if
@@ -117,22 +190,10 @@ impl Pack {
             return Ok(None);
         };
         let bad = || Error::Corrupt(format!("{}: record of {hash}", self.path.display()));
-        let end = offset
-            .checked_add(RECORD as u64)
-            .and_then(|n| n.checked_add(stored));
-        let size = usize::try_from(stored).map_err(|_| bad())?;
-        if end.is_none_or(|end| end > self.len) {
-            return Err(bad());
-        }
-        let mut data = vec![0; RECORD + size];
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::io(&self.path)(e)),
+        let len = stored.checked_add(RECORD as u64).ok_or_else(bad)?;
+        let Some(mut data) = self.bytes(offset, len)? else {
+            return Ok(None);
         };
-        file.seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read_exact(&mut data))
-            .map_err(Error::io(&self.path))?;
         if data[18..RECORD] != hash.0 || u64_at(&data, 10) != stored {
             return Err(bad());
         }
@@ -189,7 +250,9 @@ fn scan(file: &mut File, len: u64, path: &Path) -> Result<Vec<Entry>> {
         let next = (at + RECORD as u64)
             .checked_add(stored)
             .filter(|n| *n <= len);
-        entries.push((Hash::from_slice(&head[18..]).ok_or_else(bad)?, at, stored));
+        if head[0] != GROUP {
+            entries.push((Hash::from_slice(&head[18..]).ok_or_else(bad)?, at, stored));
+        }
         at = next.ok_or_else(bad)?;
     }
     Ok(entries)
@@ -220,6 +283,17 @@ impl Current {
     }
 }
 
+impl Current {
+    fn record(&mut self, hash: &Hash, object: &Stored) -> Result<()> {
+        let mut head = vec![object.kind, object.encoding];
+        head.extend_from_slice(&object.len.to_le_bytes());
+        head.extend_from_slice(&(object.data.len() as u64).to_le_bytes());
+        head.extend_from_slice(&hash.0);
+        self.write(&head)?;
+        self.write(&object.data)
+    }
+}
+
 impl PackWriter {
     pub fn new(dir: &Path, tmp: &Path) -> PackWriter {
         PackWriter {
@@ -231,34 +305,66 @@ impl PackWriter {
     }
 
     pub fn put(&mut self, hash: &Hash, object: &Stored) -> Result<()> {
+        let current = self.current()?;
+        current
+            .entries
+            .push((*hash, current.len, object.data.len() as u64));
+        current.record(hash, object)
+    }
+
+    /// Writes a group and the slices that make it up, all into one pack. The
+    /// slices lack only the first half of their data, the offset of the group.
+    pub fn put_group(
+        &mut self,
+        group: &Hash,
+        len: u64,
+        data: Vec<u8>,
+        slices: Vec<(Hash, Stored)>,
+    ) -> Result<()> {
+        let current = self.current()?;
+        let offset = current.len.to_le_bytes();
+        current.record(
+            group,
+            &Stored {
+                kind: GROUP,
+                encoding: 0,
+                len,
+                data,
+            },
+        )?;
+        for (hash, mut slice) in slices {
+            slice.data.splice(0..0, offset);
+            current
+                .entries
+                .push((hash, current.len, slice.data.len() as u64));
+            current.record(&hash, &slice)?;
+        }
+        Ok(())
+    }
+
+    /// The pack that takes the next record.
+    fn current(&mut self) -> Result<&mut Current> {
         if self.current.as_ref().is_some_and(|c| c.len >= MAX_PACK) {
             self.finish()?;
         }
-        if self.current.is_none() {
-            fsutil::create_dirs(&self.dir)?;
-            let (temp, file) = fsutil::temp_file(&self.tmp)?;
-            let (file, hasher) = (BufWriter::new(file), blake3::Hasher::new());
-            let mut new = Current {
-                temp,
-                file,
-                hasher,
-                entries: vec![],
-                len: 0,
-            };
-            new.write(PACK_MAGIC)?;
-            self.current = Some(new);
-        }
-        let Some(current) = &mut self.current else {
-            return Ok(());
+        let new = match self.current.take() {
+            Some(current) => current,
+            None => {
+                fsutil::create_dirs(&self.dir)?;
+                let (temp, file) = fsutil::temp_file(&self.tmp)?;
+                let (file, hasher) = (BufWriter::new(file), blake3::Hasher::new());
+                let mut new = Current {
+                    temp,
+                    file,
+                    hasher,
+                    entries: vec![],
+                    len: 0,
+                };
+                new.write(PACK_MAGIC)?;
+                new
+            }
         };
-        let stored = object.data.len() as u64;
-        current.entries.push((*hash, current.len, stored));
-        let mut head = vec![object.kind, object.encoding];
-        head.extend_from_slice(&object.len.to_le_bytes());
-        head.extend_from_slice(&stored.to_le_bytes());
-        head.extend_from_slice(&hash.0);
-        current.write(&head)?;
-        current.write(&object.data)
+        Ok(self.current.insert(new))
     }
 
     /// Completes the current pack and makes it visible and durable.

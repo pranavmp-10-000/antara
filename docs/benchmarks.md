@@ -6,19 +6,28 @@ Measured with `scripts/benchmark.sh` on 2026-12-25 (12 threads, local SSD, zstd 
 
 Store size in MB after packing; the smallest is bold:
 
-| Repository | Directory | Antara | Git + LFS | Git |
-| --- | --- | --- | --- | --- |
-| [OLIMEX/ESP32-POE](https://github.com/OLIMEX/ESP32-POE) `a48aefca61` | all | 36.5 | 92.6 | **31.2** |
-| [OLIMEX/ESP32-GATEWAY](https://github.com/OLIMEX/ESP32-GATEWAY) `d45c9bc812` | all | **28.9** | 49.5 | 30.4 |
-| [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) (LeRobot arm) `141aea7bca` | all | **146.1** | 450.5 | 156.6 |
-| [OLIMEX/ESP32-EVB](https://github.com/OLIMEX/ESP32-EVB) `a3ec2f4481` | all | 91.5 | 99.6 | **77.5** |
-| [greatscottgadgets/hackrf](https://github.com/greatscottgadgets/hackrf) `6166455ade` | `hardware` | 12.9 | 12.5 | **12.4** |
+| Repository | Directory | Antara | Git + LFS | Git | Git, `gc --aggressive` |
+| --- | --- | --- | --- | --- | --- |
+| [OLIMEX/ESP32-POE](https://github.com/OLIMEX/ESP32-POE) `a48aefca61` | all | **27.4** | 92.6 | 31.2 | 31.0 |
+| [OLIMEX/ESP32-GATEWAY](https://github.com/OLIMEX/ESP32-GATEWAY) `d45c9bc812` | all | **26.5** | 49.5 | 30.5 | 27.8 |
+| [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) (LeRobot arm) `141aea7bca` | all | **128.9** | 450.5 | 156.6 | 151.6 |
+| [OLIMEX/ESP32-EVB](https://github.com/OLIMEX/ESP32-EVB) `a3ec2f4481` | all | **48.0** | 99.6 | 77.6 | 77.2 |
+| [greatscottgadgets/hackrf](https://github.com/greatscottgadgets/hackrf) `6166455ade` | `hardware` | **11.4** | 12.5 | 12.4 | 12.2 |
 
 Every one of the 100 revisions came back byte-exact.
 
-**What this shows.** Antara is smaller than Git with LFS on four of the five and 3% larger on HackRF, which is almost only KiCad text. Plain packed Git is smaller than Antara on three of the five: it stores a small edit as a delta, while Antara stores the whole 64 KB chunk around it. Antara does best where large CAD files dominate.
+**What this shows.** Antara is the smallest on all five, by 5% (GATEWAY) to 38% (EVB) against the better of the two Git columns. Two things make the difference, both in `antara gc`:
 
-**Time.** Antara was slower than both to commit in most runs (10 to 35 s for the 20 commits, against 1 to 17 s). It syncs every write to disk, so this varies a lot with the disk and with what else is running. Its `gc` took 2 to 14 s.
+- **Differences.** An object that is like another one is stored as its difference from it. Antara looks at the same place in neighbouring versions of the file, and compares sketches of the content, which also finds a board that was copied to a folder for its next revision. This alone took ESP32-EVB from 91.5 to 53.9 MB.
+- **Groups.** What has nothing to build on is compressed together with its neighbours, 4 MB at a time, instead of 64 KB. This saves another 2 to 12%.
+
+The newest version of a file stays whole, and older ones are at most 16 steps away from a whole one. For 60 versions of a 2.8 MB board with a few edits each, the store went from 4.8 to 0.53 MB; the newest version took 8 ms to restore and the oldest 24 ms.
+
+**Before `gc`,** new objects are only compressed one by one. The stores then are 3% to 130% larger than after it, so run it now and then.
+
+**Time.** `gc` took 3 to 23 s, against 1 to 28 s for Git, and up to 0.7 GB of memory. Later runs leave finished packs of 32 MB or more alone. Antara took 4 to 19 s to commit the 20 revisions, Git 1 to 13 s and Git with LFS 1 to 10 s; Antara syncs every write to disk.
+
+**Tried without success.** Chains of 50 steps, eight candidates for a base and zstd level 22 each changed the size by less than 0.3%. Differences from two bases at once would save 0.5% to 3%, but reading an object could then take a whole tree of others.
 
 Run it on your own project:
 

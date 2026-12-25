@@ -26,6 +26,8 @@ const MAX_TEXT: usize = 200;
 
 /// Longer names inside a path are cut.
 const MAX_NAME: usize = 64;
+/// Longer names and identities of objects are cut; every change repeats them.
+const MAX_LABEL: usize = 200;
 /// Longer paths do not name a field; the thing they lead to is compared as a
 /// whole. So is the rest of a design whose paths take more than this together:
 /// a long key around many values would take the product of the two.
@@ -159,6 +161,11 @@ impl Document {
         text(&self.root, "format")
     }
 
+    /// The unit of its lengths.
+    pub fn units(&self) -> &str {
+        text(&self.root, "units")
+    }
+
     fn list(&self, key: &str) -> impl Iterator<Item = &Map<String, Value>> {
         let list = self.root.get(key).and_then(Value::as_array);
         list.into_iter().flatten().filter_map(Value::as_object)
@@ -250,7 +257,8 @@ fn text<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
 }
 
 fn feature_id(feature: &Map<String, Value>) -> String {
-    format!("feature:{}", id_of(feature).unwrap_or_default())
+    let id = id_of(feature).unwrap_or_default();
+    cut(&format!("feature:{id}"), MAX_LABEL)
 }
 
 /// The ID of an entry of a list, or its name if it has none.
@@ -321,6 +329,9 @@ pub struct Shape {
     loose: BTreeSet<String>,
     /// What should be a list but is not.
     odd: Vec<Value>,
+    /// The content of the constraints that read the same in the list of them.
+    /// One that is made again has another ID, and can have other settings.
+    same: BTreeMap<String, Vec<String>>,
 }
 
 impl Shape {
@@ -343,6 +354,7 @@ impl Shape {
             for (n, entry) in entries.iter().enumerate() {
                 let mut entry = entry.clone();
                 let id = entry.as_object().and_then(id_of).unwrap_or(n.to_string());
+                let text = entry.as_object().map(|c| describe(c, points, curves));
                 if let Value::Object(map) = &mut entry {
                     // The value of a dimension comes from its parameter, or is
                     // only measured.
@@ -350,8 +362,17 @@ impl Shape {
                         map.remove("value");
                     }
                     for (key, value) in map {
+                        if (kind, key.as_str()) == ("constraint", "directions") {
+                            // Each is a line and a vector, or nothing.
+                            for pair in value.as_array_mut().into_iter().flatten() {
+                                if let Some(line) = pair.get_mut(0) {
+                                    *line = name_at(curves, line);
+                                }
+                            }
+                            continue;
+                        }
                         let list = match (kind, key.as_str()) {
-                            ("curve", "a" | "b" | "c" | "m" | "apex" | "pts") => points,
+                            ("curve", "a" | "b" | "c" | "m" | "apex" | "pts" | "handles") => points,
                             ("constraint", "p" | "q" | "center") => points,
                             ("constraint", "a" | "b" | "c" | "l") => curves,
                             _ => continue,
@@ -366,6 +387,13 @@ impl Shape {
                         *value = Value::Array(ids);
                     }
                 }
+                if let Some(text) = text.filter(|_| kind == "constraint") {
+                    let mut content = entry.clone();
+                    if let Value::Object(map) = &mut content {
+                        map.remove("id");
+                    }
+                    out.same.entry(text).or_default().push(content.to_string());
+                }
                 let mut key = format!("{kind} {id}");
                 while out.entries.contains_key(&key) {
                     key.push('\'');
@@ -373,6 +401,7 @@ impl Shape {
                 out.entries.insert(key, entry);
             }
         }
+        out.same.values_mut().for_each(|all| all.sort());
         for point in points.iter().filter_map(Value::as_object).filter_map(id_of) {
             if !used.contains(&point) {
                 out.loose.insert(point);
@@ -381,8 +410,8 @@ impl Shape {
         out
     }
 
-    /// Whether something that both have is not the same, or a point came or
-    /// went that belongs to no curve.
+    /// Whether something that both have is not the same, or something came or
+    /// went that the lists of curves and constraints do not show.
     pub fn moved(&self, new: &Shape) -> bool {
         let both =
             |(key, value): (&String, &Value)| new.entries.get(key).is_some_and(|v| v != value);
@@ -390,7 +419,13 @@ impl Shape {
             let gone = |id: &&String| !b.entries.contains_key(&format!("point {id}"));
             a.loose.iter().any(|id| gone(&id))
         };
-        self.odd != new.odd || self.entries.iter().any(both) || lone(self, new) || lone(new, self)
+        let other =
+            |(text, all): (&String, &Vec<String>)| new.same.get(text).is_some_and(|b| b != all);
+        self.same.iter().any(other)
+            || self.odd != new.odd
+            || self.entries.iter().any(both)
+            || lone(self, new)
+            || lone(new, self)
     }
 }
 
@@ -420,13 +455,18 @@ fn params_in(
     }
 }
 
-/// A name that is not too long to repeat.
+/// A name that is not too long to repeat in a path.
 fn short(name: &str) -> String {
-    if name.len() <= MAX_NAME {
-        return name.to_owned();
+    cut(name, MAX_NAME)
+}
+
+/// Cuts a text and adds a hash of the whole.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
     }
-    let start: String = name.chars().take(MAX_NAME / 4).collect();
-    let hash = content_hash(name.as_bytes()).to_string();
+    let start: String = text.chars().take(max / 4).collect();
+    let hash = content_hash(text.as_bytes()).to_string();
     format!("{start}…{}", &hash[..16])
 }
 
@@ -440,6 +480,11 @@ pub struct Names {
     count: BTreeMap<(&'static str, String), usize>,
     /// Bytes that paths of fields took so far.
     paths: Cell<usize>,
+    /// Whether they reached the limit.
+    pub full: Cell<bool>,
+    /// Compare lists and maps as a whole. If one side reaches the limit, both
+    /// have to stop at the same places.
+    pub coarse: Cell<bool>,
 }
 
 impl Names {
@@ -480,26 +525,85 @@ impl Names {
         })
     }
 
+    /// The number of a feature that is given by number or by name.
+    fn feature_id(&self, value: &Value) -> String {
+        let Some(name) = value.as_str() else {
+            return value.to_string();
+        };
+        let mut found = self
+            .names
+            .iter()
+            .filter(|((kind, _), n)| *kind == "feature" && *n == name);
+        match (found.next(), found.next()) {
+            (Some(((_, id), _)), None) => id.clone(),
+            _ => value.to_string(),
+        }
+    }
+
     /// Whether there is room for `n` more fields below a path.
     fn room(&self, path: &str, n: usize) -> bool {
+        if path.len() > MAX_PATH || self.coarse.get() {
+            return false;
+        }
         let size = n.saturating_mul(path.len() + MAX_NAME);
         let paths = self.paths.get().saturating_add(size);
-        let fits = path.len() <= MAX_PATH && paths <= MAX_PATHS;
-        if fits {
-            self.paths.set(paths);
+        if paths > MAX_PATHS {
+            self.full.set(true);
+            return false;
         }
-        fits
+        self.paths.set(paths);
+        true
     }
 }
 
 type Fields = BTreeMap<String, (Class, Field)>;
 
+/// Ends the name of a field with the exact value of one that is shown in
+/// another way: a rounded number, or the name of what a number refers to. If
+/// only this field changed, the change would not show otherwise.
+pub const EXACT: char = '\0';
+
+fn put(out: &mut Fields, path: &str, class: Class, field: Field, exact: Option<String>) {
+    let mut path = path.to_owned();
+    while out.contains_key(&path) {
+        path.push('\'');
+    }
+    if let Some(exact) = exact {
+        let exact = match exact.len() {
+            0..=MAX_TEXT => Field::Text(exact),
+            _ => Field::Digest(content_hash(exact.as_bytes()).to_string()),
+        };
+        out.insert(format!("{path}{EXACT}"), (class, exact));
+    }
+    out.insert(path, (class, field));
+}
+
+/// The JSON of a value in which some number is shown rounded.
+fn rounded(value: &Value) -> Option<String> {
+    fn any(value: &Value) -> bool {
+        match value {
+            Value::Number(n) if n.is_f64() => {
+                n.as_f64().is_some_and(|n| number(n).parse() != Ok(n))
+            }
+            Value::Array(list) => list.iter().any(any),
+            _ => false,
+        }
+    }
+    any(value).then(|| value.to_string())
+}
+
 /// A number without noise in its last digits.
 pub fn number(n: f64) -> String {
+    if n != 0.0 && n.abs() < 1e-4 {
+        let text = format!("{n:.8e}");
+        let (digits, power) = text.split_once('e').unwrap_or((&text, "0"));
+        let digits = digits.trim_end_matches('0').trim_end_matches('.');
+        return format!("{digits}e{power}");
+    }
     let text = format!("{n:.9}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
-    // Too small to show like that, or too large to have decimals.
-    if (text.trim_start_matches('-') == "0" && n != 0.0) || n.abs() >= 1e15 {
+    // Too large to have decimals.
+    if n.abs() >= 1e15 {
         return format!("{n:e}");
     }
     if text == "-0" { "0" } else { text }.to_owned()
@@ -516,16 +620,11 @@ fn digest(value: &Value) -> Field {
 
 /// Adds a value as one field, or as one for each thing in it.
 fn flatten(path: &str, key: &str, value: &Value, class: Class, names: &Names, out: &mut Fields) {
-    let mut put = |field| {
-        let mut path = path.to_owned();
-        while out.contains_key(&path) {
-            path.push('\'');
-        }
-        out.insert(path, (class, field));
-    };
     if let Some(name) = names.get(key, value) {
-        return put(Field::Text(name));
+        let exact = format!("{name} #{value}");
+        return put(out, path, class, Field::Text(name), Some(exact));
     }
+    let mut put = |field| put(out, path, class, field, rounded(value));
     match value {
         Value::Null => put(Field::Text("none".into())),
         Value::Bool(b) => put(Field::Bool(*b)),
@@ -724,8 +823,8 @@ pub const VALUE: &str = "value";
 
 fn object(id: String, kind: &'static str, name: &str, class: Class) -> Object {
     Object {
-        name: if name.is_empty() { &id } else { name }.to_owned(),
-        id,
+        name: cut(if name.is_empty() { &id } else { name }, MAX_LABEL),
+        id: cut(&id, MAX_LABEL),
         kind,
         class,
         fields: BTreeMap::new(),
@@ -783,9 +882,11 @@ fn feature(feature: &Map<String, Value>, names: &Names) -> Object {
                     let name = names.get("feature", v);
                     name.unwrap_or_else(|| v.as_str().map_or(v.to_string(), short))
                 };
+                let list_ids = list.iter().map(|v| names.feature_id(v));
                 let list = Field::List(list.iter().map(name).collect());
-                let field = (Class::Functional, list);
-                out.fields.insert(key.clone(), field);
+                let exact: Vec<String> = list_ids.collect();
+                let exact = Some(exact.join(" "));
+                put(&mut out.fields, key, Class::Functional, list, exact);
             }
             (key, _) => {
                 let class = if FEATURE_METADATA.contains(&key) {
@@ -797,6 +898,9 @@ fn feature(feature: &Map<String, Value>, names: &Names) -> Object {
             }
         }
     }
+    // Some versions only write it if it is set.
+    let absent = (Class::Functional, Field::Bool(false));
+    out.fields.entry("suppressed".into()).or_insert(absent);
     reads.remove(&out.id);
     out.reads = reads.into_iter().collect();
     if kind == "feature" {
@@ -831,9 +935,11 @@ fn entry(
         if key == "transform"
             && let Some((position, rotation)) = placement(value)
         {
-            for (key, value) in [("position", position), ("rotation", rotation)] {
-                let field = (class, Field::Text(value));
-                out.fields.insert(key.into(), field);
+            let rows = value.as_array().map_or(&[][..], Vec::as_slice);
+            let (axes, last) = rows.split_at(3);
+            for (key, text, rows) in [("position", position, last), ("rotation", rotation, axes)] {
+                let exact = rounded(&Value::Array(rows.to_vec()));
+                put(&mut out.fields, key, class, Field::Text(text), exact);
             }
             continue;
         }

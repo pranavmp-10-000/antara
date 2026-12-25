@@ -119,6 +119,15 @@ fn same_point(a: &[f64; 3], b: &[f64; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= DISTANCE)
 }
 
+/// An amount in millionths, or as text if it is too large for that.
+fn amount(n: f64, unit: &str, field: fn(i64) -> Field) -> Field {
+    let millionths = (n * 1e6).round();
+    match millionths.abs() < 9e18 {
+        true => field(millionths as i64),
+        false => Field::Text(format!("{} {unit}", number(n))),
+    }
+}
+
 fn object(body: &Body) -> Object {
     let [volume, area, mass] = body.amounts;
     let [min, max, center] = &body.points;
@@ -127,11 +136,11 @@ fn object(body: &Body) -> Object {
         let all: Vec<String> = p.iter().map(|n| short(*n)).collect();
         Field::Text(format!("({}) mm", all.join(", ")))
     };
-    let volume = Field::Volume((volume * 1e6).round() as i64);
+    let volume = amount(volume, "mm³", Field::Volume);
     let (what, place_class) = (Class::Functional, Class::Placement);
     let fields = [
         ("volume", what, volume),
-        ("area", what, Field::Area((area * 1e6).round() as i64)),
+        ("area", what, amount(area, "mm²", Field::Area)),
         ("mass", what, Field::Text(format!("{} g", short(mass)))),
         (
             "size",
@@ -273,6 +282,15 @@ mod tests {
             fields(&old, &report("Body1", 1000.0, 0.0, "\"too large\"")),
             ["Box1 error", "Sketch1 degrees of freedom"]
         );
+    }
+
+    #[test]
+    fn very_large_bodies_are_compared_too() {
+        let (old, new) = (
+            report("Hall", 2.7e13, 0.0, "null"),
+            report("Hall", 2.79e13, 0.0, "null"),
+        );
+        assert_eq!(fields(&old, &new), ["Hall volume"]);
     }
 
     #[test]

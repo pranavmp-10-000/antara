@@ -123,7 +123,11 @@ fn eval(param: &Param, length: f64, done: &BTreeMap<&str, Value>) -> Option<Valu
         name => unit(name)?,
     };
     let mut parser = Parser {
-        tokens: tokens(&param.expr)?,
+        tokens: {
+            let text = param.expr.trim_start();
+            // An `=` can mark a formula.
+            tokens(text.strip_prefix('=').unwrap_or(text))?
+        },
         at: 0,
         done,
         own,
@@ -358,7 +362,7 @@ mod tests {
             ("r", "sin(30) * 1 rad", "rad"),
             ("c", "(10 in + 5) / 1 in", ""),
             ("w", "1 in - wall", "in"),
-            ("n", "10 mm / wall", ""),
+            ("n", "=10 mm / wall", ""),
             ("a", "-(90 deg) / 2 + 5", "deg"),
             ("h", "wall * sin(30) + sqrt(wall*wall)", "mm"),
         ]);

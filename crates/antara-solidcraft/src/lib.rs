@@ -10,11 +10,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use antara_core::Result;
 use antara_core::change::{Class, Field, Kind, Record};
 use antara_core::driver::{Diff, Driver, Source};
-use antara_core::model::{Object, matching, records};
+use antara_core::model::{Matching, Object, matching, records};
 
 use expr::Values;
 
-use document::{DIMENSION, Document, GEOMETRY, Names, PARAMETER, VALUE, number, objects};
+use document::{DIMENSION, Document, EXACT, GEOMETRY, Names, PARAMETER, VALUE, number, objects};
 
 /// Extensions of design files; the second is the older one.
 pub const DESIGN: [&str; 2] = [".sc", ".solidcraft"];
@@ -89,7 +89,11 @@ impl Driver for SolidCraft {
         };
         let mut names = Names::default();
         names.add(&document);
-        Ok(objects(&document, file_name(path), &names))
+        let mut all = objects(&document, file_name(path), &names);
+        for object in &mut all {
+            object.fields.retain(|name, _| !name.ends_with(EXACT));
+        }
+        Ok(all)
     }
 }
 
@@ -107,16 +111,27 @@ pub fn compare(path: &str, old: Option<Document>, mut new: Option<Document>) -> 
         let all = d.as_ref().map(|d| objects(d, file, &names));
         all.unwrap_or_default()
     };
-    let (before, after) = (side(&old), side(&new));
+    let (mut before, mut after) = (side(&old), side(&new));
+    if names.full.get() {
+        names.coarse.set(true);
+        (before, after) = (side(&old), side(&new));
+    }
+    // Every record would repeat them; the first one of an object is enough.
+    let mut reads: HashMap<String, Vec<String>> = HashMap::new();
+    for object in before.iter_mut().chain(&mut after) {
+        if !object.reads.is_empty() {
+            reads.insert(object.id.clone(), std::mem::take(&mut object.reads));
+        }
+    }
     let matched = matching(&before, &after);
-    let mut out = records(path, &matched);
+    let mut out = exact(records(path, &matched), &matched);
     if let (Some(old), Some(new)) = (&old, &new) {
         if old.format() != new.format() {
             upgraded(&mut out);
         }
         reordered(path, old, new, &after, &mut out);
         let changed = results(path, old, new, &after, &mut out);
-        solved(old, new, &after, &changed, &mut out);
+        solved(old, new, &reads, &changed, &mut out);
     }
     let owners: Vec<_> = [&new, &old]
         .into_iter()
@@ -128,7 +143,51 @@ pub fn compare(path: &str, old: Option<Document>, mut new: Option<Document>) -> 
             record.about = vec![name.clone(), id.clone()];
         }
     }
+    for record in &mut out {
+        if let Some(reads) = reads.remove(&record.object) {
+            record.reads = reads;
+        }
+    }
     out
+}
+
+/// Turns changes of exact values into changes of the fields that they belong
+/// to, if those look the same on both sides.
+fn exact(mut records: Vec<Record>, matched: &Matching) -> Vec<Record> {
+    let is_exact = |r: &Record| r.field.as_deref().is_some_and(|f| f.ends_with(EXACT));
+    if !records.iter().any(is_exact) {
+        return records;
+    }
+    let key = |r: &Record| (r.object_kind.clone(), r.object.clone());
+    let shown: HashSet<_> = records
+        .iter()
+        .filter(|r| !is_exact(r))
+        .filter_map(|r| Some((key(r), r.field.clone()?)))
+        .collect();
+    let pairs: HashMap<_, _> = matched
+        .pairs
+        .iter()
+        .map(|p| ((p.new.kind.to_owned(), p.new.id.clone()), p))
+        .collect();
+    records.retain_mut(|r| {
+        if !is_exact(r) {
+            return true;
+        }
+        let field = r.field.take().unwrap_or_default();
+        let field = field.trim_end_matches(EXACT).to_owned();
+        if shown.contains(&(key(r), field.clone())) {
+            return false;
+        }
+        if let Some(pair) = pairs.get(&key(r)) {
+            // A side without one is exact as it is shown.
+            let value = |o: &Object| o.fields.get(&field).map(|f| f.1.clone());
+            r.old = r.old.take().or_else(|| value(pair.old));
+            r.new = r.new.take().or_else(|| value(pair.new));
+        }
+        r.field = Some(field);
+        true
+    });
+    records
 }
 
 /// A newer SolidCraft writes out settings that older versions did not have, or
@@ -260,6 +319,8 @@ fn results(
         };
         let (x, y) = (show(&before, &a.unit, old_name), show(&now, &b.unit, name));
         let cause = now.uses[name].iter().find(|used| changed.contains(*used));
+        let units = "the units of the design".to_owned();
+        let cause = cause.or((old.units() != new.units()).then_some(&units));
         let certain = x.is_some() && y.is_some();
         let same = if certain {
             x == y
@@ -296,7 +357,7 @@ fn results(
 fn solved(
     old: &Document,
     new: &Document,
-    after: &[Object],
+    reads: &HashMap<String, Vec<String>>,
     changed: &BTreeSet<String>,
     out: &mut [Record],
 ) {
@@ -311,10 +372,6 @@ fn solved(
         .collect();
     // Features that a changed parameter reaches, in the order of the timeline.
     let named = new.named_params();
-    let reads: HashMap<&str, &[String]> = after
-        .iter()
-        .map(|o| (o.id.as_str(), &o.reads[..]))
-        .collect();
     let mut reached: HashSet<String> = HashSet::new();
     for id in new.timeline() {
         let direct = named.get(&id).is_some_and(|n| !n.is_disjoint(changed));

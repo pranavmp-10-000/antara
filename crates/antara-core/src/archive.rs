@@ -86,7 +86,9 @@ struct Entry {
 
 /// Reads the directory at the end of an archive, or of its frame. In a frame
 /// it is not where the archive says, because the members before it are gone.
-fn directory(bytes: &[u8], is_frame: bool) -> Option<Vec<Entry>> {
+///
+/// Also returns by how many bytes the directory is off its place.
+fn directory(bytes: &[u8], is_frame: bool) -> Option<(Vec<Entry>, usize)> {
     const END: usize = 22;
     let last = bytes.len().checked_sub(END)?;
     let end = (last.saturating_sub(0xffff)..=last).rev().find(|at| {
@@ -94,10 +96,12 @@ fn directory(bytes: &[u8], is_frame: bool) -> Option<Vec<Entry>> {
             && u16_at(bytes, at + 20) == Some(bytes.len() - at - END)
     })?;
     let count = u16_at(bytes, end + 10)?;
+    let place = u32_at(bytes, end + 16)?;
     let mut at = match is_frame {
         true => end.checked_sub(u32_at(bytes, end + 12)?)?,
-        false => u32_at(bytes, end + 16)?,
+        false => place,
     };
+    let off = place.checked_sub(at)?;
     let mut out = Vec::new();
     for _ in 0..count {
         if !bytes.get(at..)?.starts_with(b"PK\x01\x02") {
@@ -114,7 +118,7 @@ fn directory(bytes: &[u8], is_frame: bool) -> Option<Vec<Entry>> {
         });
         at = name_end + u16_at(bytes, at + 30)? + u16_at(bytes, at + 32)?;
     }
-    Some(out)
+    Some((out, off))
 }
 
 /// Where the data of a member starts, if its header is at `header`.
@@ -144,7 +148,7 @@ fn members(content: &[u8]) -> Option<Vec<Member>> {
             name: entry.name,
         })
     };
-    let entries = directory(content, false)?.into_iter();
+    let entries = directory(content, false)?.0.into_iter();
     let mut out: Vec<Member> = entries.map(member).collect::<Option<_>>()?;
     out.sort_by_key(|m| (m.start, m.end));
     Some(out)
@@ -155,21 +159,28 @@ fn stored_members(parts: &[Part], stored: &[u8]) -> Option<Vec<Member>> {
     let sum = |n: usize, p: &Part| n.checked_add(usize::try_from(p.size).ok()?);
     let frame_at = parts.iter().try_fold(0, sum)?;
     let frame = stored.get(frame_at..)?;
-    let mut entries = directory(frame, true)?;
+    let (mut entries, off) = directory(frame, true)?;
     entries.sort_by_key(|e| e.header);
     let mut parts = parts.iter().peekable();
     // Bytes of the archive that are not in the frame, the place in the frame
     // where the last part was, and the content of the next one.
     let (mut gone, mut last, mut next) = (0, 0, 0);
+    // Where the last part ends in the archive.
+    let mut busy = 0;
     let mut out = Vec::new();
     for entry in entries {
-        let start = data_start(frame, entry.header.checked_sub(gone)?)?;
+        // A hostile archive can have members inside others.
+        if entry.header < busy {
+            return None;
+        }
+        let start = data_start(frame, entry.header - gone)?;
         let part = parts.next_if(|p| {
             entry.packed >= MIN && usize::try_from(p.before).is_ok_and(|n| last + n == start)
         });
         let (start, end, method) = match part {
             Some(part) => {
                 gone += entry.packed;
+                busy = start + gone;
                 last = start;
                 let start = next;
                 next += part.size as usize;
@@ -177,8 +188,12 @@ fn stored_members(parts: &[Part], stored: &[u8]) -> Option<Vec<Member>> {
                 (start, next, if as_is { entry.method } else { 0 })
             }
             None => {
-                let start = frame_at + start;
-                (start, start.checked_add(entry.packed)?, entry.method)
+                let end = start.checked_add(entry.packed)?;
+                let next = parts.peek().map(|p| usize::try_from(p.before));
+                if next.is_some_and(|n| n.is_ok_and(|n| end > last + n)) {
+                    return None;
+                }
+                (frame_at + start, frame_at + end, entry.method)
             }
         };
         if end > stored.len() {
@@ -193,7 +208,8 @@ fn stored_members(parts: &[Part], stored: &[u8]) -> Option<Vec<Member>> {
             name: entry.name,
         });
     }
-    parts.next().is_none().then_some(out)
+    // Otherwise it is another directory than the one the archive names.
+    (parts.next().is_none() && off == gone).then_some(out)
 }
 
 /// The content of a file; an archive can still be in pieces.
@@ -611,6 +627,26 @@ pub(crate) mod tests {
         for text in ["", "PK\x03\x04", "PK\x05\x06"] {
             assert!(split(text.as_bytes()).is_none());
         }
+    }
+
+    /// The place of the directory and its size can lead to different ones.
+    #[test]
+    fn an_archive_with_two_directories_reads_the_same_in_pieces() {
+        let (a, b) = (text(300, 1), text(300, 2));
+        let normal = |x: &'static str, y: &'static str| {
+            zip(&[(x, &a, 8, packed(&a, 6)), (y, &b, 8, packed(&b, 6))])
+        };
+        let (one, two) = (normal("a", "b"), normal("b", "a"));
+        let end = one.len() - 22;
+        let at = u32_at(&one, end + 16).unwrap();
+        // The second directory, with the names swapped, before the end.
+        let both = [&one[..end], &two[at..end], &one[end..]].concat();
+        let first = Archive::open(&both).unwrap().read("a", 1 << 20).unwrap();
+        assert!(first == a);
+        assert_eq!(restore(&both).unwrap(), both);
+        let split = split(&both).unwrap();
+        let (bytes, parts) = (split.pieces.concat(), split.parts);
+        assert!(Content { bytes, parts }.archive().is_none());
     }
 
     #[test]

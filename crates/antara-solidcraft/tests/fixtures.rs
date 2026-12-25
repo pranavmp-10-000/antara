@@ -230,6 +230,19 @@ fn no_value_can_change_unnoticed() {
                 let alone = important(&old, &edited(&old, circle));
                 let both = important(&old, &edited(&edited(&old, mutate), circle));
                 assert_ne!(alone, both, "{name}{path}");
+                // The same if the constraint was deleted and made again.
+                if let Some((list, rest)) = path.split_once("/constraints/") {
+                    let n = rest.split('/').next().unwrap();
+                    let again = |root: &mut Value| {
+                        *root
+                            .pointer_mut(&format!("{list}/constraints/{n}/id"))
+                            .unwrap() = json!("k99");
+                        circle(root);
+                    };
+                    let alone = important(&old, &edited(&old, again));
+                    let both = important(&old, &edited(&edited(&old, mutate), again));
+                    assert_ne!(alone, both, "{name}{path} made again");
+                }
             }
             count += 1;
         });
@@ -257,6 +270,61 @@ fn a_move_shows_beside_other_changes_and_without_a_false_cause() {
     assert!(important(&old, &new).contains(&moved.to_owned()));
 }
 
+/// A constraint that is made again gets a new ID and can read the same.
+#[test]
+fn a_constraint_that_was_made_again_shows() {
+    let with = |id: &str, more: Value, circle: bool| {
+        edited(&load("base.sc"), |root| {
+            let sketch = &mut root["features"][2]["sketch"];
+            let mut constraint = json!({"id": id, "type": "point_along", "p": 1, "c": 0});
+            let more = more.as_object().unwrap().clone();
+            constraint.as_object_mut().unwrap().extend(more);
+            sketch["constraints"]
+                .as_array_mut()
+                .unwrap()
+                .push(constraint);
+            if circle {
+                let circle = json!({"id": "c9", "type": "circle", "c": 0, "r": 1.0});
+                sketch["curves"].as_array_mut().unwrap().push(circle);
+            }
+        })
+    };
+    let geometry = "modify sketch Sketch2: geometry: … > …".to_owned();
+    for (a, b) in [
+        (json!({"at": 0.2}), json!({"at": 0.8})),
+        (json!({"at": 0.2}), json!({"at": 0.2, "flip": true})),
+        (json!({"far": false}), json!({"far": true})),
+    ] {
+        let shown = important(&with("k20", a.clone(), false), &with("k21", b, true));
+        assert!(shown.contains(&geometry), "{shown:?}");
+        let shown = important(&with("k20", a.clone(), false), &with("k21", a, true));
+        assert!(!shown.contains(&geometry), "{shown:?}");
+    }
+}
+
+#[test]
+fn deleting_a_curve_does_not_change_the_others() {
+    let sketch = |circle: bool| {
+        edited(&load("base.sc"), |root| {
+            let sketch = &mut root["features"][2]["sketch"];
+            let point = |n: i32| json!({"id": format!("q{n}"), "pos": [n, 0.0], "fixed": false});
+            let first = if circle { 1 } else { 0 };
+            sketch["points"] = (0..first + 4).map(|n| point(n + 1 - first)).collect();
+            let spline = json!({"id": "s1", "type": "spline", "pts": [first, first + 1],
+                "handles": [first + 2, first + 3]});
+            let line = json!({"id": "l1", "type": "line", "a": first, "b": first + 1});
+            let circle = circle.then(|| json!({"id": "c1", "type": "circle", "c": 0, "r": 1.0}));
+            sketch["curves"] = circle.into_iter().chain([spline, line]).collect();
+            sketch["constraints"] = json!([{"id": "k1", "type": "pattern_point", "p": first,
+                "q": first + 1, "directions": [[first + 1, [1.0, 0.0]], null]}]);
+        })
+    };
+    assert_eq!(
+        important(&sketch(true), &sketch(false)),
+        ["modify sketch Sketch2: curves: circle c1,spline s1,line l1 > spline s1,line l1"]
+    );
+}
+
 #[test]
 fn a_reference_is_more_than_its_name() {
     let same = edited(&load("base.sc"), |root| {
@@ -270,6 +338,15 @@ fn a_reference_is_more_than_its_name() {
     let shown = important(&same, &new);
     let wanted = "modify feature Extrude2: sketch: Hole (#3) > Hole (#1)";
     assert!(shown.contains(&wanted.to_owned()), "{shown:?}");
+    // A name that looks like that label.
+    let odd = |to: i32| {
+        edited(&same, |root| {
+            root["features"][4]["name"] = json!("Hole (#1)");
+            root["features"][3]["sketch"] = json!(to);
+            root["features"][3]["features"] = json!([to]);
+        })
+    };
+    assert_eq!(important(&odd(1), &odd(5)).len(), 2);
 }
 
 #[test]
@@ -292,6 +369,19 @@ fn a_parameter_without_a_known_value_is_not_forgotten() {
     );
 }
 
+/// Older versions named the features of a pattern, newer ones number them.
+#[test]
+fn a_name_and_the_number_it_stands_for_are_the_same() {
+    let with = |features: Value| {
+        edited(&load("base.sc"), |root| {
+            root["features"][4]["features"] = features
+        })
+    };
+    let by_name = with(json!(["Extrude1"]));
+    assert!(important(&by_name, &with(json!([2]))).is_empty());
+    assert_eq!(important(&by_name, &with(json!([4]))).len(), 1);
+}
+
 #[test]
 fn an_edit_shows_although_the_format_is_newer() {
     let old = edited(&load("base.sc"), |root| {
@@ -307,7 +397,7 @@ fn an_edit_shows_although_the_format_is_newer() {
     });
     assert_eq!(
         important(&old, &new),
-        ["modify feature Box1: suppressed: - > true"]
+        ["modify feature Box1: suppressed: false > true"]
     );
 }
 
@@ -324,6 +414,14 @@ fn small_values_and_odd_keys_count() {
         important(&old, &new).len()
     };
     assert_eq!(set("/sheet/tolerance", json!(9e-10)), 2);
+    // Closer than what is shown.
+    assert_eq!(set("/sheet/n", json!(40.000_000_1)), 2);
+    let old_n = edited(&old, |root| root["sheet"]["n"] = json!(0.001_234_567_801));
+    let new_n = edited(&old_n, |root| {
+        root["sheet"]["n"] = json!(0.001_234_567_809);
+        add_param(root, "a", "1 mm");
+    });
+    assert_eq!(important(&old_n, &new_n).len(), 2);
     assert_eq!(set("/sheet/A/B", json!(2)), 2);
     assert_eq!(set("/sheet/A.B", json!(2)), 2);
     assert_eq!(set("/sheet/n", json!(40.000_000_000_000_01)), 1, "noise");
@@ -359,6 +457,40 @@ fn long_keys_and_names_stay_cheap() {
             .sum();
         assert!(records.len() > 20_000 && size < 10_000_000, "{size}");
     }
+
+    // The same for what every change of a feature repeats.
+    let feature = |n: i64, name: &str| {
+        let fields: serde_json::Map<String, Value> =
+            (0..20_000).map(|i| (format!("a{i}"), json!(n))).collect();
+        let uses: Vec<String> = (0..20_000).map(|i| format!("F{i}:top")).collect();
+        edited(&load("base.sc"), |root| {
+            let more = json!({"id": name, "name": name, "type": "x", "more": fields, "uses": uses});
+            root["features"].as_array_mut().unwrap().push(more);
+        })
+    };
+    let records = compare("a.sc", Some(feature(1, &long)), Some(feature(2, &long)));
+    let size =
+        |r: &Record| r.name.len() + r.object.len() + r.reads.iter().map(String::len).sum::<usize>();
+    let size: usize = records.iter().map(size).sum();
+    assert!(records.len() >= 20_000 && size < 20_000_000, "{size}");
+    assert!(records.iter().any(|r| r.reads.len() > 10_000));
+}
+
+/// If one side is too large to list, the other must stop at the same places.
+#[test]
+fn reaching_the_limit_does_not_look_like_deletions() {
+    let with = |n: usize, bend: i64| {
+        let many: serde_json::Map<String, Value> =
+            (0..n).map(|i| (format!("a{i}"), json!(i))).collect();
+        edited(&load("base.sc"), |root| {
+            root["aaa"] = json!(many);
+            root["sheet"] = json!({"rule": {"bend": bend, "gap": 1}});
+        })
+    };
+    let records = compare("a.sc", Some(with(10, 2)), Some(with(1_100_000, 9)));
+    let sheet = |r: &&Record| r.field.as_deref().is_some_and(|f| f.starts_with("sheet"));
+    let sheet: Vec<String> = records.iter().filter(sheet).map(line).collect();
+    assert_eq!(sheet, ["modify design a.sc: sheet: … > …"]);
 }
 
 #[test]

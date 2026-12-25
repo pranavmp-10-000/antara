@@ -56,7 +56,7 @@ Store size in MB after packing, for designs that were edited and saved with `sol
 | Wheel with 31 spokes, radii | 11 | 8.3 | **2.9** | 6.6 | 7.7 | 6.6 |
 | Plate with an imported STEP file | 7 | 13.2 | **3.8** | 6.3 | 13.2 | 9.3 |
 
-**What it costs.** Adding and committing a whole history takes 1.0 to 1.3 s instead of 0.4 to 1.0 s. Nearly all of that is `add`, which packs each member again to check that it gives the same bytes; for the largest file, 1.9 MB that unpack to 7.4 MB, that is about 80 ms. `gc` takes 0.9 to 2.0 s instead of 0.1 to 0.2 s, because it has more to compress. Reading a design to compare it does not pack anything. And most of what is stored is not the design: without the evaluated bodies and pictures that SolidCraft saves in each file, the three stores would take 0.015, 0.008 and 0.22 MB. Antara cannot leave them out, because a file must come back exactly.
+**What it costs.** Adding and committing a whole history takes 1.0 to 1.3 s instead of 0.4 to 1.0 s. For large files most of that is `add`, which packs each member again to check that it gives the same bytes; for the largest file, 1.9 MB that unpack to 7.4 MB, that is about 80 ms. `gc` takes 0.9 to 2.0 s instead of 0.1 to 0.2 s, because it has more to compress. `commit` takes 0.1 s more over a history, because it reads and compares the designs. And most of what is stored is not the design: without the evaluated bodies and pictures that SolidCraft saves in each file, the three stores would take 0.015, 0.008 and 0.22 MB. Antara cannot leave them out, because a file must come back exactly.
 
 **Saving without an edit.** SolidCraft 0.72.0 opened and saved each design in its repository, twice:
 

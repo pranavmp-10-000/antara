@@ -1,7 +1,9 @@
 //! `antara`: version control for hardware design files.
 
 mod commands;
+mod design;
 mod raw;
+mod render;
 mod text;
 
 use std::io::{ErrorKind, Write};
@@ -60,31 +62,25 @@ enum Command {
         #[arg(short = 'n', long, value_name = "N")]
         max_count: Option<usize>,
     },
-    /// Show a commit and the files it changed
+    /// Show a commit and what it changed
     Show {
         /// Commit to show
         #[arg(default_value = "HEAD")]
         rev: String,
+        /// Show cosmetic and metadata changes too
+        #[arg(long)]
+        all: bool,
     },
-    /// Show what changed in tracked files
+    /// Show what changed in the design
     ///
     /// Without revisions, compares HEAD with the working copy. With one,
     /// compares that revision with the working copy.
-    Diff {
-        /// Old revision
-        old: Option<String>,
-        /// New revision
-        new: Option<String>,
-        /// Compare lines of text, and sizes of binary files
-        #[arg(long, required = true)]
-        raw: bool,
-        /// Compare with the staged files instead of the working copy
-        #[arg(long, conflicts_with = "new")]
-        staged: bool,
-        /// Only this file or directory
-        #[arg(long = "file", value_name = "PATH")]
-        files: Vec<PathBuf>,
-    },
+    Diff(design::DiffArgs),
+    /// Work with the bill of materials
+    #[command(subcommand)]
+    Bom(Bom),
+    /// Show the state of the repository on one screen, for AI agents
+    Context(render::Output),
     /// List, create or delete branches
     Branch {
         /// Branch to create; lists branches if missing
@@ -130,6 +126,12 @@ enum Command {
     },
     /// Verify every stored object and reference
     Fsck,
+}
+
+#[derive(Subcommand)]
+enum Bom {
+    /// Show parts that were added, removed or changed
+    Diff(design::BomArgs),
 }
 
 fn main() -> ExitCode {

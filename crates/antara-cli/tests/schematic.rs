@@ -1,0 +1,475 @@
+//! Phase 3: explaining changes to schematics.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use common::Sandbox;
+use serde_json::Value;
+
+/// Two resistors in a row between labels IN and OUT, joined by a wire.
+///
+/// Pins are 2.54 mm left and right of a symbol's centre.
+struct Schematic {
+    parts: Vec<(&'static str, &'static str, i32, i32)>,
+    wires: Vec<[(i32, i32); 2]>,
+    labels: Vec<(&'static str, i32, i32)>,
+    generator: &'static str,
+}
+
+fn pair() -> Schematic {
+    Schematic {
+        parts: vec![("R12", "10k", 10, 10), ("R13", "1k", 20, 10)],
+        wires: vec![[(12, 10), (18, 10)]],
+        labels: vec![("IN", 8, 10), ("OUT", 22, 10)],
+        generator: "eeschema",
+    }
+}
+
+impl Schematic {
+    fn text(&self) -> String {
+        let mm = |n: i32| format!("{:.2}", f64::from(n) * 1.27);
+        let pin = |n: i32, x: i32| {
+            format!(
+                "(pin passive line (at {} 0 0) (length 1.27) (name \"~\") (number \"{n}\"))",
+                mm(x)
+            )
+        };
+        let mut out = format!(
+            "(kicad_sch (version 20250114) (generator \"{}\") (uuid \"root\") (paper \"A4\")\n\
+             (lib_symbols (symbol \"Device:R\" (symbol \"R_1_1\" {} {})))\n",
+            self.generator,
+            pin(1, -2),
+            pin(2, 2)
+        );
+        for (name, value, x, y) in &self.parts {
+            out += &format!(
+                "(symbol (lib_id \"Device:R\") (at {} {} 0) (unit 1) (uuid \"id-{name}\")\n\
+                 (property \"Reference\" \"{name}\" (at 0 0 0))\n\
+                 (property \"Value\" \"{value}\" (at 0 0 0))\n\
+                 (property \"Footprint\" \"R_0402\" (at 0 0 0))\n\
+                 (instances (project \"p\" (path \"/root\" (reference \"{name}\") (unit 1)))))\n",
+                mm(*x),
+                mm(*y)
+            );
+        }
+        for (n, [a, b]) in self.wires.iter().enumerate() {
+            let xy = |p: &(i32, i32)| format!("(xy {} {})", mm(p.0), mm(p.1));
+            out += &format!("(wire (pts {} {}) (uuid \"w{n}\"))\n", xy(a), xy(b));
+        }
+        for (name, x, y) in &self.labels {
+            out += &format!(
+                "(label \"{name}\" (at {} {} 0) (uuid \"l-{name}\"))\n",
+                mm(*x),
+                mm(*y)
+            );
+        }
+        out + ")\n"
+    }
+}
+
+fn repo(sch: &Schematic) -> Sandbox {
+    let s = Sandbox::new();
+    s.write("main.kicad_sch", sch.text());
+    s.commit("first");
+    s
+}
+
+/// The "Try it" section of phase 3 in the roadmap.
+#[test]
+fn value_and_net_changes_show_and_a_move_does_not() {
+    let s = repo(&pair());
+    let mut sch = pair();
+    sch.parts[0].1 = "4k7";
+    // R12 and everything attached to it moves; R13 loses the label OUT.
+    sch.parts[0].3 = 14;
+    sch.wires = vec![[(12, 14), (12, 10)], [(12, 10), (18, 10)]];
+    sch.labels[0].2 = 14;
+    sch.labels[1].0 = "FB";
+    s.write("main.kicad_sch", sch.text());
+    let diff = s.ok(&["diff"]);
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (visible, hidden) = diff.split_once("  (").unwrap();
+    // One pin is all that OUT and FB share, so they count as one renamed net.
+    let renamed = "main.kicad_sch R12 value 10k → 4k7 net /FB renamed from /OUT";
+    assert_eq!(squash(visible), renamed);
+    assert!(hidden.contains("cosmetic not shown"), "{diff}");
+    let status = s.ok(&["status"]);
+    assert!(
+        status.contains("M main.kicad_sch  (1 net, 1 symbol)"),
+        "{status}"
+    );
+    assert!(s.ok(&["diff", "--all"]).contains("position"));
+}
+
+#[test]
+fn a_pin_that_moves_to_another_net() {
+    let mut sch = pair();
+    sch.parts.push(("R14", "2k", 10, 20));
+    sch.labels.push(("IN", 12, 20));
+    let s = repo(&sch);
+    sch.labels[2].0 = "OUT";
+    s.write("main.kicad_sch", sch.text());
+    let compact = s.ok(&["diff", "--agent"]);
+    assert!(
+        compact.contains("\n~ net /IN -R14.2\n~ net /OUT +R14.2\n"),
+        "{compact}"
+    );
+    let item = s.ok(&["diff", "--agent", "--item", "R14"]);
+    assert!(item.contains("net /IN"), "{item}");
+    assert!(!s.ok(&["diff", "--agent", "--item", "R12"]).contains("net"));
+    assert!(!s.ok(&["diff", "--agent", "--net", "/IN"]).contains("/OUT"));
+}
+
+#[test]
+fn moving_only_is_cosmetic() {
+    let s = repo(&pair());
+    let mut sch = pair();
+    for part in &mut sch.parts {
+        part.3 += 5;
+    }
+    sch.wires[0] = [(12, 15), (18, 15)];
+    sch.labels.iter_mut().for_each(|l| l.2 += 5);
+    s.write("main.kicad_sch", sch.text());
+    assert_eq!(
+        s.ok(&["diff"]),
+        "main.kicad_sch\n  (5 cosmetic not shown; use --all)\n"
+    );
+    assert!(s.ok(&["status"]).contains("(only cosmetic)"));
+}
+
+#[test]
+fn saving_again_is_not_a_design_change() {
+    let s = repo(&pair());
+    s.write("main.kicad_sch", pair().text().replace('\n', "\n\t"));
+    assert!(s.ok(&["status"]).contains("(no design change)"));
+    assert!(
+        s.ok(&["diff", "--all"])
+            .contains("saved again without a design change")
+    );
+    let sch = Schematic {
+        generator: "other",
+        ..pair()
+    };
+    s.write("main.kicad_sch", sch.text());
+    assert!(s.ok(&["status"]).contains("(only metadata)"));
+}
+
+#[test]
+fn bom_diff_lists_parts_and_quantities() {
+    let s = repo(&pair());
+    let mut sch = pair();
+    sch.parts[0].1 = "1k";
+    sch.parts.push(("R9", "1k", 40, 40));
+    s.write("main.kicad_sch", sch.text());
+    let bom = s.ok(&["bom", "diff"]);
+    let squashed = bom.split_whitespace().collect::<Vec<_>>().join(" ");
+    let expected = "main.kicad_sch R9 added (1k, R_0402) R12 value 10k → 1k Quantities \
+                    1 → 0 10k R_0402 1 → 3 1k R_0402";
+    assert_eq!(squashed, expected);
+    let json: Value = serde_json::from_str(&s.ok(&["bom", "diff", "--json"])).unwrap();
+    assert_eq!(json["quantities"][1]["new"], 3);
+    let compact = s.ok(&["bom", "diff", "--agent"]);
+    assert!(compact.contains("\nqty 1k R_0402 1 > 3\n"), "{compact}");
+}
+
+#[test]
+fn json_has_every_record() {
+    let s = repo(&pair());
+    let mut sch = pair();
+    sch.parts[0].1 = "4k7";
+    sch.parts[1].3 = 11;
+    s.write("main.kicad_sch", sch.text());
+    let json: Value = serde_json::from_str(&s.ok(&["diff", "--json"])).unwrap();
+    assert_eq!(json["schema"], 1);
+    let records = json["records"].as_array().unwrap();
+    let find = |field: &str| records.iter().find(|r| r["field"] == field).unwrap();
+    let value = find("value");
+    assert_eq!(value["name"], "R12");
+    assert_eq!(
+        (&value["old"], &value["new"]),
+        (&"10k".into(), &"4k7".into())
+    );
+    assert_eq!(find("position")["class"], "cosmetic");
+    assert_eq!(find("position")["new"]["y_mm"], 13.97);
+    // `--format` and the environment choose the same thing.
+    let mut command = s.command(&["diff"]);
+    let out = command.env("ANTARA_FORMAT", "json").output().unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        s.ok(&["diff", "--format", "json"])
+    );
+}
+
+#[test]
+fn output_can_be_limited_and_continued() {
+    let s = Sandbox::new();
+    s.write("main.kicad_sch", pair().text());
+    s.commit("first");
+    let mut sch = pair();
+    for n in 0..40 {
+        let name: &'static str = format!("R{}", 100 + n).leak();
+        sch.parts.push((name, "1k", 100, 100 + 10 * n));
+    }
+    s.write("main.kicad_sch", sch.text());
+    let all = s.ok(&["diff", "--agent"]);
+    let mut lines: Vec<String> = Vec::new();
+    let mut skip = 0;
+    loop {
+        let args = [
+            "diff",
+            "--agent",
+            "--max-tokens",
+            "100",
+            "--skip",
+            &skip.to_string(),
+        ];
+        let part = s.ok(&args);
+        assert!(part.len() < 420, "{}", part.len());
+        let mut part: Vec<&str> = part.lines().collect();
+        let cut = part.pop_if(|l| l.starts_with("cut: "));
+        lines.extend(
+            part.iter()
+                .skip(usize::from(skip > 0))
+                .map(|l| l.to_string()),
+        );
+        match cut {
+            Some(cut) => skip = cut.rsplit(' ').next().unwrap().parse().unwrap(),
+            None => break,
+        }
+    }
+    assert_eq!(lines.join("\n") + "\n", all);
+}
+
+#[test]
+fn stat_context_and_show() {
+    let s = repo(&pair());
+    let mut sch = pair();
+    sch.parts[0].1 = "4k7";
+    s.write("main.kicad_sch", sch.text());
+    s.write("notes.txt", "x");
+    assert_eq!(s.ok(&["diff", "--stat"]), "main.kicad_sch: 1 functional\n");
+    let context = s.ok(&["context"]);
+    assert!(context.starts_with("on main ") && context.contains("unstaged=1 untracked=1"));
+    assert!(
+        context.contains("\nM main.kicad_sch functional=1\n"),
+        "{context}"
+    );
+    s.commit("second");
+    assert!(s.ok(&["show"]).contains("R12  value 10k → 4k7"));
+    let first = s.ok(&["show", "HEAD~1"]);
+    assert!(first.contains("added with 3 nets, 2 symbols"), "{first}");
+    assert!(s.ok(&["show", "--all", "HEAD~1"]).contains("R13"));
+}
+
+#[test]
+fn unreadable_and_unknown_files_are_reported() {
+    let s = repo(&pair());
+    s.write("part.step", "v1");
+    s.commit("step");
+    s.write("part.step", "v2, longer");
+    s.write("main.kicad_sch", "(kicad_sch (");
+    let diff = s.ok(&["diff"]);
+    assert!(
+        diff.contains("cannot be read as a design: S-expression: unclosed list"),
+        "{diff}"
+    );
+    assert!(diff.contains("content 2 bytes → 10 bytes"), "{diff}");
+    s.commit("broken files can be committed");
+    s.ok(&["fsck"]);
+}
+
+/// Nets of a design change although only a lower sheet was edited.
+#[test]
+fn nets_of_a_hierarchy() {
+    let s = Sandbox::new();
+    let fixtures = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../antara-kicad/fixtures/probe/"
+    );
+    let read = |name: &str| std::fs::read_to_string(format!("{fixtures}{name}")).unwrap();
+    s.write("hw/probe.kicad_sch", read("probe.kicad_sch"));
+    s.write("hw/child.kicad_sch", read("child.kicad_sch"));
+    s.commit("first");
+    s.write(
+        "hw/child.kicad_sch",
+        read("child.kicad_sch").replace("\"D0\"", "\"D1\""),
+    );
+    let diff = s.ok(&["diff"]);
+    // The sheet is used twice, so two nets of the design change.
+    for net in ["net /BUS5", "net /BUS9"] {
+        assert!(diff.contains(net), "{net}: {diff}");
+    }
+    assert!(
+        diff.starts_with("hw/child.kicad_sch\n  (1 cosmetic"),
+        "{diff}"
+    );
+    let status = s.ok(&["status"]);
+    assert!(
+        status.contains("hw/probe.kicad_sch as a whole: "),
+        "{status}"
+    );
+}
+
+fn fixture(name: &str) -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../antara-kicad/fixtures/");
+    std::fs::read_to_string(format!("{dir}{name}")).unwrap()
+}
+
+/// New references change the automatic names of nets, but connect nothing.
+#[test]
+fn renumbering_parts_does_not_change_nets() {
+    let s = Sandbox::new();
+    let old = fixture("esp32-poe/M1.kicad_sch");
+    s.write("a.kicad_sch", &old);
+    s.commit("first");
+    let swapped = old
+        .replace("\"C10\"", "\"X\"")
+        .replace("\"C12\"", "\"C10\"");
+    s.write("a.kicad_sch", swapped.replace("\"X\"", "\"C12\""));
+    let diff = s.ok(&["diff"]);
+    assert!(
+        diff.contains("C10  renamed from C12") && !diff.contains("net "),
+        "{diff}"
+    );
+}
+
+/// What one side cannot read must not look deleted.
+#[test]
+fn an_unreadable_sheet_does_not_invent_changes() {
+    let s = Sandbox::new();
+    s.write("probe.kicad_sch", fixture("probe/probe.kicad_sch"));
+    s.write("child.kicad_sch", fixture("probe/child.kicad_sch"));
+    s.commit("first");
+    for damaged in ["child.kicad_sch", "probe.kicad_sch"] {
+        s.write(damaged, "<<<<<<< ours");
+        let diff = s.ok(&["diff"]);
+        assert!(
+            diff.contains(&format!("nets  not compared: {damaged} cannot be read")),
+            "{diff}"
+        );
+        assert!(!diff.contains("  net /"), "{diff}");
+        let bom = s.ok(&["bom", "diff"]);
+        assert!(
+            bom.starts_with("warning: ") && !bom.contains("deleted"),
+            "{bom}"
+        );
+        s.ok(&["restore", "."]);
+    }
+}
+
+#[test]
+fn net_class_areas_are_compared() {
+    let area =
+        |x: i32| format!("(rule_area (polyline (pts (xy {x} 0) (xy 9 9)) (uuid \"poly{x}\")))\n");
+    let with = |areas: &[i32]| {
+        let text = pair().text();
+        let areas: String = areas.iter().map(|x| area(*x)).collect();
+        format!("{}{areas})\n", text.strip_suffix(")\n").unwrap())
+    };
+    let s = Sandbox::new();
+    s.write("a.kicad_sch", with(&[1, 2, 3]));
+    s.commit("first");
+    s.write("a.kicad_sch", with(&[2, 3]));
+    let diff = s.ok(&["diff"]);
+    assert!(diff.contains("1 net class directives changed"), "{diff}");
+}
+
+/// KiCad 10 keeps bus aliases in the project file.
+#[test]
+fn a_bus_alias_in_the_project_file_changes_nets() {
+    let project =
+        |members: &str| format!("{{\"schematic\": {{\"bus_aliases\": {{\"MEM\": [{members}]}}}}}}");
+    let sheet = |name: &str, x: i32, y: i32| {
+        format!(
+            "(sheet (at {x} {y}) (size 10 10) (uuid \"s-{name}\")\n\
+             (property \"Sheetname\" \"{name}\") (property \"Sheetfile\" \"child.kicad_sch\")\n\
+             (pin \"{{MEM}}\" input (at {x} {y} 0) (uuid \"p-{name}\")))\n"
+        )
+    };
+    let mut child = pair();
+    child.labels = vec![("A", 8, 10)];
+    let child = child.text();
+    let hier = "(hierarchical_label \"{MEM}\" (at 100 100 0) (uuid \"h\")))\n";
+    let child = format!("{}{hier}", child.strip_suffix(")\n").unwrap());
+    let bus = "(bus (pts (xy 50 50) (xy 50 90)) (uuid \"b\"))\n";
+    let mut root = pair();
+    (root.parts, root.wires, root.labels) = (vec![], vec![], vec![]);
+    let root = root.text();
+    let root = root.strip_suffix(")\n").unwrap();
+    let root = format!(
+        "{root}{}{}{bus})\n",
+        sheet("one", 50, 50),
+        sheet("two", 50, 90)
+    );
+
+    let s = Sandbox::new();
+    s.write("p.kicad_sch", root);
+    s.write("child.kicad_sch", child);
+    s.write("p.kicad_pro", project("\"B\""));
+    s.commit("first");
+    s.write("p.kicad_pro", project("\"A\", \"B\""));
+    let diff = s.ok(&["diff"]);
+    assert!(diff.contains("p.kicad_sch\n  net "), "{diff}");
+}
+
+#[test]
+fn a_renamed_net_can_be_followed() {
+    let mut sch = pair();
+    sch.parts.push(("R14", "2k", 10, 20));
+    sch.parts.push(("R15", "2k", 10, 30));
+    sch.labels
+        .extend([("SDA", 12, 20), ("SDA", 12, 30), ("SDA", 8, 30)]);
+    let s = repo(&sch);
+    for label in &mut sch.labels[2..] {
+        label.0 = "I2C";
+    }
+    sch.labels.pop();
+    s.write("main.kicad_sch", sch.text());
+    let diff = s.ok(&["diff", "--agent", "--net", "/SDA"]);
+    assert!(
+        diff.contains("~ net /I2C was /SDA\n~ net /I2C -R15.1\n"),
+        "{diff}"
+    );
+    assert!(
+        s.ok(&["diff", "--item", "R14"])
+            .contains("renamed from /SDA")
+    );
+}
+
+#[test]
+fn unannotated_parts_are_counted_one_by_one() {
+    let s = repo(&pair());
+    let mut sch = pair();
+    for (n, value) in ["10k", "1k", "1k"].into_iter().enumerate() {
+        sch.parts.push(("R?", value, 40, 40 + 10 * n as i32));
+    }
+    s.write("main.kicad_sch", sch.text());
+    let bom = s.ok(&["bom", "diff", "--agent"]);
+    assert_eq!(
+        bom.matches("+ R? 1k").count() + bom.matches("+ R? \"1k").count(),
+        2,
+        "{bom}"
+    );
+    assert!(bom.contains("qty 1k R_0402 1 > 3"), "{bom}");
+    assert!(
+        s.fails(&["bom", "diff", "--file", "typo"])
+            .contains("not the root schematic")
+    );
+}
+
+#[test]
+fn context_mentions_nets_changed_from_a_lower_sheet() {
+    let s = Sandbox::new();
+    s.write("probe.kicad_sch", fixture("probe/probe.kicad_sch"));
+    s.write("child.kicad_sch", fixture("probe/child.kicad_sch"));
+    s.commit("first");
+    s.write(
+        "child.kicad_sch",
+        fixture("probe/child.kicad_sch").replace("\"D0\"", "\"D1\""),
+    );
+    let context = s.ok(&["context"]);
+    assert!(
+        context.contains("\n= probe.kicad_sch functional="),
+        "{context}"
+    );
+}

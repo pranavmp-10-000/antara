@@ -2,7 +2,7 @@
 
 Version control for hardware design files: KiCad, SolidCraft and STEP. Antara keeps Git's model (commits, branches, merges, remotes) and adds storage built for large binaries, plus diffs and merges that work on parts, nets and features instead of lines.
 
-**Status: early development.** Local history works: commit, branch, switch and restore any file. Diffs and merges that understand designs come next; the [roadmap](docs/ROADMAP.md) lists each phase and how to try it. The storage format may still change.
+**Status: early development.** Local history works for any file, and Antara explains changes to KiCad schematics. Boards come next; the [roadmap](docs/ROADMAP.md) lists each phase and how to try it. The storage format may still change.
 
 The name is the Kannada word ಅಂತರ (*antara*), meaning difference.
 
@@ -24,6 +24,17 @@ antara commit -m "first" --author "Asha <asha@example.com>"   # or set ANTARA_AU
 antara switch -c experiment
 antara status
 ```
+
+Edit a schematic in KiCad, then:
+
+```sh
+antara diff                  # R12 value 10k → 4k7, net SDA +U3.5
+antara diff --item R12       # one part and its nets
+antara bom diff main~3 main  # parts and quantities
+antara status                # one line for each changed file
+```
+
+Moved symbols and redrawn wires are only counted; `--all` lists them. `--json` gives every record to programs, and `--agent` one short line per change to AI agents.
 
 Large files are split into chunks, so a small edit to a big STEP file costs kilobytes. `antara gc` packs the store ([benchmarks](docs/benchmarks.md)); `antara diff --raw` compares lines and bytes.
 

@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
+use antara_core::change::Class;
 use antara_core::object::Commit;
 use antara_core::refs::Head;
 use antara_core::repo::Change;
-use antara_core::{Error, Hash, Repo, Result, is_under};
+use antara_core::{Error, Hash, Repo, Result};
 
 use crate::text::{clean, line, size, time};
-use crate::{Cli, Command};
+use crate::{Bom, Cli, Command, design, render};
 
 /// Number of packs above which `commit` recommends `gc`.
 const MANY_PACKS: usize = 100;
@@ -65,7 +66,7 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
             let max = max_count.unwrap_or(usize::MAX);
             log(&repo, &rev, path.as_deref(), max, &mut out)?;
         }
-        Command::Show { rev } => {
+        Command::Show { rev, all } => {
             let hash = repo.resolve(&rev)?;
             let commit = repo.store.commit(&hash)?;
             describe(&hash, &commit, &mut out);
@@ -73,6 +74,13 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
             for (path, change) in repo.commit_changes(&commit)? {
                 let _ = writeln!(out, "{} {}", letter(change), line(&path));
             }
+            let records = design::commit_records(&repo, &rev)?;
+            let shown = if all {
+                Class::ALL.into()
+            } else {
+                design::important()
+            };
+            let _ = write!(out, "\n{}", render::human(&records, &shown));
         }
         Command::Branch { name: None, .. } => {
             let head = repo.refs.head()?;
@@ -125,32 +133,9 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
                 repo.restore(&paths(&p)?, source.as_ref())?;
             }
         }
-        Command::Diff {
-            old,
-            new,
-            raw: _,
-            staged,
-            files,
-        } => {
-            let files = paths(&files)?;
-            let old = match old {
-                Some(rev) => Some(repo.resolve(&rev)?),
-                None => repo.head_commit()?,
-            };
-            let old = repo.snapshot_commit(old.as_ref())?;
-            let new = match new {
-                Some(rev) => repo.snapshot_commit(Some(&repo.resolve(&rev)?))?,
-                None if staged => repo.snapshot_index()?,
-                None => repo.snapshot_working()?,
-            };
-            for file in &files {
-                let mut all = old.files.keys().chain(new.files.keys());
-                if !all.any(|p| is_under(p, file)) {
-                    return Err(Error::NotFound(format!("no tracked file matches {file:?}")));
-                }
-            }
-            crate::raw::diff(&repo, &old, &new, &files, &mut out)?;
-        }
+        Command::Diff(args) => out = design::diff(&repo, &args, &paths)?,
+        Command::Bom(Bom::Diff(args)) => out = design::bom(&repo, &args, &paths)?,
+        Command::Context(output) => out = design::context(&repo, &output)?,
         Command::Gc { prune } => {
             let gc = repo.gc(prune)?;
             let (kept, removed) = (gc.kept, gc.removed);
@@ -182,14 +167,14 @@ fn default_author() -> String {
     user.unwrap_or_else(|_| "unknown".into())
 }
 
-fn head_name(repo: &Repo) -> Result<String> {
+pub fn head_name(repo: &Repo) -> Result<String> {
     Ok(match repo.refs.head()? {
         Head::Branch(name) => name,
         Head::Detached(hash) => format!("detached {}", hash.short()),
     })
 }
 
-fn title(commit: &Commit) -> String {
+pub fn title(commit: &Commit) -> String {
     line(
         commit
             .message
@@ -200,7 +185,7 @@ fn title(commit: &Commit) -> String {
     )
 }
 
-fn letter(change: Change) -> char {
+pub fn letter(change: Change) -> char {
     match change {
         Change::Added => 'A',
         Change::Modified => 'M',
@@ -258,15 +243,37 @@ fn status(repo: &Repo, out: &mut String) -> Result<()> {
     if repo.head_commit()?.is_none() {
         out.push_str("No commits yet\n");
     }
-    for (title, list) in [
-        ("Staged:", &status.staged),
-        ("Not staged:", &status.unstaged),
-    ] {
+    let staged = match status.staged.is_empty() {
+        true => vec![],
+        false => {
+            let head = repo.snapshot_commit(repo.head_commit()?.as_ref())?;
+            design::compare(repo, &head, &repo.snapshot_index()?)?
+        }
+    };
+    let unstaged = match status.unstaged.is_empty() {
+        true => vec![],
+        false => design::compare(repo, &repo.snapshot_index()?, &repo.snapshot_working()?)?,
+    };
+    let lists = [
+        ("Staged:", &status.staged, staged),
+        ("Not staged:", &status.unstaged, unstaged),
+    ];
+    for (title, list, records) in lists {
         if !list.is_empty() {
             let _ = writeln!(out, "\n{title}");
         }
-        for (path, change) in list {
-            let _ = writeln!(out, "  {} {}", letter(*change), line(path));
+        let paths: Vec<String> = list.iter().map(|(p, _)| p.clone()).collect();
+        let (words, others) = design::summaries(&records, &paths);
+        for ((path, change), words) in list.iter().zip(words) {
+            let words = if words.is_empty() {
+                words
+            } else {
+                format!("  ({words})")
+            };
+            let _ = writeln!(out, "  {} {}{words}", letter(*change), line(path));
+        }
+        for (path, words) in others {
+            let _ = writeln!(out, "    {} as a whole: {words}", line(&path));
         }
     }
     if !status.untracked.is_empty() {

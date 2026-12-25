@@ -1018,6 +1018,17 @@ impl Repo {
         self.store.read_file(&entry.hash).map(Some)
     }
 
+    /// Size of a file of a snapshot in bytes; `None` if it is not there.
+    pub fn size(&self, snapshot: &Snapshot, path: &str) -> Result<Option<u64>> {
+        let Some(entry) = snapshot.files.get(path) else {
+            return Ok(None);
+        };
+        if snapshot.working {
+            return Ok(self.worktree.metadata(path)?.map(|m| m.len()));
+        }
+        self.store.blob(&entry.hash).map(|b| Some(b.size))
+    }
+
     /// Objects that an object points at.
     fn links(&self, hash: &Hash, kind: Kind) -> Result<Vec<(Hash, Kind)>> {
         Ok(match kind {

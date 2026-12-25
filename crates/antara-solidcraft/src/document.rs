@@ -262,12 +262,40 @@ impl Document {
         out
     }
 
-    /// Gives bodies their new names wherever the document speaks of them.
+    /// Gives bodies their new names where SolidCraft keeps names of bodies.
     pub fn rename_bodies(&mut self, names: &BTreeMap<String, String>) {
-        if !names.is_empty() {
-            self.root
-                .iter_mut()
-                .for_each(|(key, value)| rename(key, value, names));
+        if names.is_empty() {
+            return;
+        }
+        for path in BY_BODY {
+            let mut parts = path.split('/').skip(1);
+            let top = parts.next().and_then(|key| self.root.get_mut(key));
+            let map = parts.fold(top, |at, key| at?.get_mut(key));
+            if let Some(Value::Object(map)) = map {
+                // All at once: neither name is on both sides.
+                let moved: Vec<(&String, Value)> = names
+                    .iter()
+                    .filter_map(|(old, new)| Some((new, map.remove(old)?)))
+                    .collect();
+                map.extend(moved.into_iter().map(|(new, value)| (new.clone(), value)));
+            }
+        }
+        for (key, value) in &mut self.root {
+            // Keys that hold bodies only in features, or in some of them.
+            if let ("features", Value::Array(features)) = (key.as_str(), &mut *value) {
+                for feature in features.iter_mut().filter_map(Value::as_object_mut) {
+                    let keys: &[&str] = match text(feature, "type") {
+                        "combine" => &["target", "targets", "tools"],
+                        _ => &["targets"],
+                    };
+                    for key in keys {
+                        if let Some(value) = feature.get_mut(*key) {
+                            rename("bodies", value, names);
+                        }
+                    }
+                }
+            }
+            rename(key, value, names);
         }
     }
 
@@ -474,29 +502,52 @@ fn name_at(list: &[Value], at: &Value) -> Value {
     id.map_or_else(|| at.clone(), Value::String)
 }
 
+/// Renames the bodies in a value that is kept under `key`: only where the key
+/// says that it holds bodies. The same word can be a parameter or a material.
 fn rename(key: &str, value: &mut Value, names: &BTreeMap<String, String>) {
     match value {
-        // Names of other things.
-        Value::String(_) if ["expr", "id", "name", "param", "type"].contains(&key) => {}
-        Value::String(s) => {
+        Value::String(s) if holds_bodies(key) => {
             if let Some(new) = names.get(s) {
                 s.clone_from(new);
             }
         }
         Value::Array(list) => list.iter_mut().for_each(|v| rename(key, v, names)),
-        Value::Object(map) => {
-            for (old, new) in names {
-                if !map.contains_key(new)
-                    && let Some(value) = map.remove(old)
-                {
-                    map.insert(new.clone(), value);
-                }
-            }
-            map.iter_mut().for_each(|(k, v)| rename(k, v, names));
-        }
+        Value::Object(map) => map.iter_mut().for_each(|(k, v)| rename(k, v, names)),
         _ => {}
     }
 }
+
+/// Whether text under this key is the name of a body. A key that is missing
+/// here only costs an extra line in a diff.
+fn holds_bodies(key: &str) -> bool {
+    const BODIES: &[&str] = &[
+        "bodies",
+        "body",
+        "body_names",
+        "edgeless_bodies",
+        "hidden_bodies",
+        "massless_bodies",
+        "participants",
+        "path_body",
+        "requested_body_names",
+        "tool_bodies",
+        "tool_body",
+        "triangle_edge_bodies",
+    ];
+    BODIES.contains(&key)
+}
+
+/// Maps that have the names of bodies as keys.
+const BY_BODY: &[&str] = &[
+    "/appearances/bodies",
+    "/body_components",
+    "/body_offsets",
+    "/collision_shapes",
+    "/file_materials",
+    "/materials",
+    "/plastic/assigned",
+    "/print_faces",
+];
 
 /// Finds names of parameters in expressions.
 fn params_in(

@@ -64,7 +64,7 @@ fn file_name(path: &str) -> &str {
 
 impl Driver for SolidCraft {
     fn version(&self) -> u32 {
-        3
+        4
     }
 
     fn handles(&self, path: &str) -> bool {
@@ -299,7 +299,8 @@ fn reordered(
     {
         if let Some(object) = known.get(id.as_str()) {
             let class = Class::Functional;
-            let record = Record::new(Kind::Modify, class, path, id, object.kind, &object.name);
+            let mut record = Record::new(Kind::Modify, class, path, id, object.kind, &object.name);
+            record.probable = ids.values().any(|new| new == id);
             out.push(record.with("order", then.remove(id), now.remove(id)));
         }
     }

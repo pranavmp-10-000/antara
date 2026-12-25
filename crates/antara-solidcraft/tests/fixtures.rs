@@ -445,6 +445,110 @@ fn a_body_with_another_name_is_the_same_body() {
     );
 }
 
+/// The name of a body can also be that of a parameter, a material or a key.
+#[test]
+fn renaming_a_body_touches_nothing_else_of_that_name() {
+    let with = |body: &str, distance: &str, material: &str| {
+        edited(&load("base.sc"), |root| {
+            add_param(root, "side", "9 mm");
+            root["features"][1]["body_names"] = json!([body]);
+            root["features"][1]["extent"]["distance"] = json!(distance);
+            root["features"][3]["participants"] = json!([body]);
+            root["materials"] = json!({ body: material });
+        })
+    };
+    let renamed = |from: &str, to: &str| {
+        let shown = important(&with(from, "wall", "Steel"), &with(to, "wall", "Steel"));
+        assert_eq!(shown, [format!("rename body {to}: -: - > -")]);
+    };
+    renamed("wall", "side");
+    renamed("Steel", "Plate");
+    // `a` is a key of every line, `line` a type.
+    renamed("a", "left");
+    renamed("line", "circle");
+    assert_eq!(
+        important(
+            &with("wall", "wall", "Steel"),
+            &with("side", "side", "Steel")
+        ),
+        [
+            "modify feature Extrude1: extent.distance: wall > side",
+            "rename body side: -: - > -",
+        ]
+    );
+    assert_eq!(
+        important(
+            &with("Steel", "wall", "Steel"),
+            &with("Brass", "wall", "Brass")
+        ),
+        [
+            "modify design a.sc: materials.Brass: Steel > Brass",
+            "rename body Brass: -: - > -",
+        ]
+    );
+}
+
+/// The same for every text in a design: it changes from the old name of a body
+/// to the new one, while the body does too.
+#[test]
+fn no_text_can_change_behind_a_renamed_body() {
+    let mut count = 0;
+    for name in ["base.sc", "looks.sc", "hinge-format-101.solidcraft"] {
+        let old = load(name);
+        let root = Value::Object(old.root.clone());
+        leaves(&root, "", &mut |path| {
+            let value = root.pointer(path).unwrap();
+            let key = path.trim_end_matches(|c: char| c.is_ascii_digit() || c == '/');
+            // Names of bodies and features, and the format, are not such texts.
+            let aside = [
+                "body_names",
+                "param_names",
+                "participants",
+                "body",
+                "bodies",
+                "/format",
+                "/name",
+                "/id",
+            ];
+            let (Value::String(text), false) = (value, aside.iter().any(|a| key.ends_with(a)))
+            else {
+                return;
+            };
+            if ![
+                "/features/",
+                "/params/",
+                "/materials/",
+                "/assembly/",
+                "/units",
+            ]
+            .iter()
+            .any(|b| path.starts_with(b))
+            {
+                return;
+            }
+            let body = |document: &Document, body: &str| {
+                edited(document, |root| {
+                    let last = root["features"].as_array_mut().unwrap().last_mut().unwrap();
+                    last["body_names"] = json!([body]);
+                })
+            };
+            let to = format!("{text}x");
+            let both = body(
+                &edited(&old, |root| *root.pointer_mut(path).unwrap() = json!(to)),
+                &to,
+            );
+            let shown = important(&body(&old, text), &both);
+            assert!(
+                shown.iter().any(|l| l.starts_with("rename body")),
+                "{name}{path}"
+            );
+            assert!(shown.len() >= 2, "{name}{path}: {shown:?}");
+            count += 1;
+        });
+    }
+    assert!(count > 60, "{count}");
+}
+
 #[test]
 fn joints_and_placements_are_readable() {
     let with = |angle: f64, x: f64| {

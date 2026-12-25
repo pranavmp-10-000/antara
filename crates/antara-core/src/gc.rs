@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::delta::{self, Similar, Sketch};
 use crate::object::Kind;
-use crate::pack::{Pack, PackWriter, Stored};
+use crate::pack::{MAX_PACK, Pack, PackWriter, Stored};
 use crate::store::{DELTA, Gc, RAW_FINAL, SLICE, Store, group_hash, read_dir, zstd_error};
 use crate::{Error, Hash, Result};
 
@@ -20,8 +20,18 @@ use crate::{Error, Hash, Result};
 const BEST: i32 = 19;
 /// Level for finding out which base is the best one.
 const TRIAL: i32 = 3;
-/// `gc` does not touch a finished pack of at least this size.
-const SETTLED: u64 = 32 * 1024 * 1024;
+/// Sizes of packs, in bytes. Only tests use others than the default.
+struct Sizes {
+    /// `gc` does not touch a finished pack of at least this size.
+    settled: u64,
+    /// It starts a new one from this size on.
+    full: u64,
+}
+
+const SIZES: Sizes = Sizes {
+    settled: 32 * 1024 * 1024,
+    full: MAX_PACK,
+};
 /// Objects handled at a time; each is at most about 1 MB.
 const BATCH: usize = 128;
 /// Content kept in memory because it may become a base again.
@@ -180,6 +190,10 @@ impl Store {
     /// Moves every object that `keep` accepts into new packs and deletes the
     /// rest. The caller holds the repository lock.
     pub(crate) fn gc(&self, plan: &Plan, keep: impl Fn(&Hash) -> bool) -> Result<Gc> {
+        self.gc_with(plan, keep, &SIZES)
+    }
+
+    fn gc_with(&self, plan: &Plan, keep: impl Fn(&Hash) -> bool, sizes: &Sizes) -> Result<Gc> {
         let mut gc = Gc {
             before: self.disk_size()?,
             ..Gc::default()
@@ -192,7 +206,7 @@ impl Store {
             .map(|p| Pack::open(p))
             .collect::<Result<Vec<_>>>()?;
         let mut finished = Finished::default();
-        let stay = self.settled(&packs, &loose, &keep, &mut finished)?;
+        let stay = self.settled(&packs, &loose, &keep, sizes.settled, &mut finished)?;
         let mut old = [paths, self.pack_files("idx")?].concat();
         old.retain(|path| !stay.contains(&path.with_extension("pack")));
 
@@ -208,7 +222,7 @@ impl Store {
         let order: Vec<Hash> = order.filter(|hash| left.remove(hash)).collect();
 
         let mut writer = PackWriter::new(&self.packs, &self.tmp);
-        self.repack(&order, plan, &mut finished, &mut writer)?;
+        self.repack(&order, plan, sizes.full, &mut finished, &mut writer)?;
         writer.finish()?;
 
         // Everything is safe in the new packs, so the old copies can go.
@@ -236,12 +250,13 @@ impl Store {
         packs: &[Pack],
         loose: &HashSet<Hash>,
         keep: &impl Fn(&Hash) -> bool,
+        least: u64,
         finished: &mut Finished,
     ) -> Result<HashSet<PathBuf>> {
         let mut good: Vec<(usize, HashMap<Hash, Option<Hash>>)> = Vec::new();
         let mut taken: HashSet<Hash> = HashSet::new();
         for (n, pack) in packs.iter().enumerate() {
-            if pack.size() < SETTLED
+            if pack.size() < least
                 || pack.scanned
                 || !pack.hashes().all(|h| keep(&h) && !taken.contains(&h))
             {
@@ -300,6 +315,7 @@ impl Store {
         &self,
         order: &[Hash],
         plan: &Plan,
+        full: u64,
         finished: &mut Finished,
         writer: &mut PackWriter,
     ) -> Result<()> {
@@ -357,19 +373,37 @@ impl Store {
                 here.insert(hash, content);
             }
 
-            let best = parallel(&work, |(object, bases)| smallest(object, bases, &here))?;
-            for ((object, _), form) in work.into_iter().zip(best) {
-                let base = match form {
-                    Form::Delta(mut stored, mut base) => {
-                        // Only now is it known how far a base in the same
-                        // batch is from a whole object.
-                        if let Some(nearer) = finished.usable(base).filter(|n| *n != base) {
-                            stored = difference(object, &nearer, &self.find(&nearer)?.2)?;
-                            base = nearer;
-                        }
-                        writer.put(&object.hash, &stored)?;
-                        Some(base)
+            let mut best = parallel(&work, |(object, bases)| smallest(object, bases, &here))?;
+            // Only now is it known how far a base in the same batch is from a
+            // whole object. Where that is too far, take one that is nearer.
+            let mut again: Vec<(usize, Hash)> = Vec::new();
+            for (n, ((object, _), form)) in work.iter().zip(&best).enumerate() {
+                let mut base = match form {
+                    Form::Delta(_, base) => Some(*base),
+                    _ => None,
+                };
+                if let Some(first) = base {
+                    let nearer = finished.usable(first);
+                    if nearer != Some(first) {
+                        again.extend(nearer.map(|nearer| (n, nearer)));
+                        base = nearer;
                     }
+                }
+                finished.add(object.hash, base);
+            }
+            let redone = parallel(&again, |(n, nearer)| {
+                let content = match here.get(nearer).cloned().or_else(|| recent.get(nearer)) {
+                    Some(content) => content,
+                    None => self.find(nearer)?.2,
+                };
+                difference(work[*n].0, nearer, &content)
+            })?;
+            for ((n, nearer), stored) in again.into_iter().zip(redone) {
+                best[n] = Form::Delta(stored, nearer);
+            }
+            for ((object, _), form) in work.into_iter().zip(best) {
+                match form {
+                    Form::Delta(stored, _) => writer.put(&object.hash, &stored)?,
                     Form::Raw => {
                         let (kind, data) = (object.kind as u8, object.content.to_vec());
                         let len = data.len() as u64;
@@ -382,15 +416,15 @@ impl Store {
                                 data,
                             },
                         )?;
-                        None
                     }
-                    Form::Grouped(group) => {
-                        groups[group as usize].add(object, writer)?;
-                        None
-                    }
-                };
-                finished.add(object.hash, base);
+                    Form::Grouped(group) => groups[group as usize].add(object, writer)?,
+                }
                 recent.add(object.hash, object.content.clone());
+            }
+            if writer.size() >= full {
+                // With its groups, so that no pack needs a later one.
+                groups.iter_mut().try_for_each(|g| g.finish(writer))?;
+                writer.finish()?;
             }
         }
         groups.iter_mut().try_for_each(|g| g.finish(writer))
@@ -503,12 +537,7 @@ impl Groups {
                 data,
             },
         ));
-        if self.open.content.len()
-            >= std::env::var("X_GROUP")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(GROUP)
-        {
+        if self.open.content.len() >= GROUP {
             self.full.push(std::mem::take(&mut self.open));
         }
         if self.full.len() >= processors().min(GROUPS_AT_ONCE) {
@@ -724,6 +753,131 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains(&Kind::Chunk.hash(b).to_string()), "{error}");
+    }
+
+    /// The packs of one `gc` only need earlier ones, so all but the last stay.
+    #[test]
+    fn several_packs_settle() {
+        let s = sandbox();
+        for n in 0..12 {
+            for mut content in [text(n), text(100 + n)] {
+                s.store.put(Kind::Chunk, &content).unwrap();
+                for edit in 0..15 {
+                    content.splice(edit * 50..edit * 50 + 3, *b"new");
+                    s.store.put(Kind::Chunk, &content).unwrap();
+                }
+            }
+        }
+        let sizes = Sizes {
+            settled: 5_000,
+            full: 5_000,
+        };
+        s.store.gc_with(&Plan::default(), |_| true, &sizes).unwrap();
+        let first = s.store.pack_files("pack").unwrap();
+        assert!(first.len() >= 3, "{}", first.len());
+        let new = s.store.put(Kind::Chunk, &text(999)).unwrap();
+        s.store.gc_with(&Plan::default(), |_| true, &sizes).unwrap();
+        let second = s.store.pack_files("pack").unwrap();
+        let stayed = first.iter().filter(|p| second.contains(p)).count();
+        assert!(stayed >= first.len() - 1, "{stayed} of {}", first.len());
+        assert_eq!(s.store.get(Kind::Chunk, &new).unwrap(), text(999));
+        for hash in s.store.list().unwrap() {
+            assert!(s.store.damage(&hash).unwrap().is_empty());
+        }
+    }
+
+    /// Repositories from before chunking have files as a single chunk.
+    #[test]
+    fn an_object_larger_than_any_group() {
+        let s = sandbox();
+        let content = b"(line of a design file that repeats)\n".repeat(2_000_000);
+        let hash = s.store.put(Kind::Chunk, &content).unwrap();
+        s.store.gc(&Plan::default(), |_| true).unwrap();
+        let store = Store::open(s._dir.path());
+        assert!(store.get(Kind::Chunk, &hash).unwrap() == content);
+    }
+
+    /// The same group in two packs, damaged in one of them.
+    #[test]
+    fn a_good_copy_does_not_vouch_for_another() {
+        let s = sandbox();
+        let content = text(1);
+        let hash = s.store.put(Kind::Chunk, &content).unwrap();
+        s.store.gc(&Plan::default(), |_| true).unwrap();
+        let good = s.store.pack_files("pack").unwrap().remove(0);
+        let mut bytes = fs::read(&good).unwrap();
+        bytes[200] ^= 1;
+        // Read last, so that the good one is in memory by then.
+        let bad = good.with_file_name("zz.pack");
+        fs::write(&bad, bytes).unwrap();
+        fs::copy(good.with_extension("idx"), bad.with_extension("idx")).unwrap();
+        s.store.reload().unwrap();
+        assert_eq!(s.store.get(Kind::Chunk, &hash).unwrap(), content);
+        assert_eq!(s.store.damage(&hash).unwrap().len(), 1);
+        assert!(!s.store.is_good(&hash, &Pack::open(&bad).unwrap()).unwrap());
+        s.store
+            .gc_with(
+                &Plan::default(),
+                |_| true,
+                &Sizes {
+                    settled: 1,
+                    full: MAX_PACK,
+                },
+            )
+            .unwrap();
+        assert!(!bad.exists());
+        let store = Store::open(s._dir.path());
+        assert_eq!(store.get(Kind::Chunk, &hash).unwrap(), content);
+    }
+
+    #[test]
+    fn a_file_without_its_base_is_not_complete() {
+        let all = versions(2);
+        let (a, b) = (&all[0][..], &all[1][..]);
+        let s = sandbox();
+        let mut batch = s.store.batch();
+        let blob = batch.put_file(a).unwrap();
+        batch.finish().unwrap();
+        assert!(s.store.has_file(&blob));
+        for chunk in s.store.blob(&blob).unwrap().chunks {
+            fs::remove_file(s.store.path(&chunk)).unwrap();
+        }
+        assert!(!s.store.has_file(&blob));
+        assert_eq!(
+            crate::store::chunks(a).count(),
+            1,
+            "one chunk, so that the next line fits"
+        );
+        pack(&s.store, vec![(a, based_on(a, b))]);
+        assert!(s.store.has(&Kind::Chunk.hash(a)) && !s.store.has_file(&blob));
+        pack(&s.store, vec![(b, whole(b))]);
+        assert!(s.store.has_file(&blob));
+    }
+
+    #[test]
+    fn offsets_past_the_end_are_errors() {
+        let all = versions(1);
+        let s = sandbox();
+        pack(&s.store, vec![(&all[0], whole(&all[0]))]);
+        let path = s.store.pack_files("pack").unwrap().remove(0);
+        let mut index = fs::read(path.with_extension("idx")).unwrap();
+        index.truncate(index.len() - 32);
+        let at = index.len() - 16;
+        index[at..at + 8].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        let sum = *blake3::hash(&index).as_bytes();
+        fs::write(path.with_extension("idx"), [&index[..], &sum].concat()).unwrap();
+        s.store.reload().unwrap();
+        assert!(
+            Pack::open(&path)
+                .unwrap()
+                .bases(DELTA, &[RAW_FINAL])
+                .is_err()
+        );
+        assert!(
+            s.store
+                .get(Kind::Chunk, &Kind::Chunk.hash(&all[0]))
+                .is_err()
+        );
     }
 
     /// Every bit of a pack matters, or changes nothing.

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::gc::Recent;
 use crate::object::{Blob, Commit, Kind, Tree};
-use crate::pack::{Pack, PackWriter, Stored};
+use crate::pack::{MAX_PACK, Pack, PackWriter, Stored};
 use crate::{Error, Hash, Result, chunk, delta, fsutil};
 
 const HEADER: usize = 10;
@@ -59,9 +59,6 @@ type Packs = Arc<Vec<Arc<Pack>>>;
 
 /// A stored copy of an object, and the pack it is in.
 type Copy = (Stored, Option<Arc<Pack>>);
-
-/// Longest group that is unpacked.
-const MAX_GROUP: u64 = 64 * 1024 * 1024;
 
 /// What [`Store::gc`] did.
 #[derive(Debug, Default)]
@@ -280,21 +277,26 @@ impl Store {
     fn group(&self, pack: &Pack, offset: u64) -> Result<Arc<Vec<u8>>> {
         let gone = || Error::NotFound(format!("{} is gone", pack.path.display()));
         let (hash, len, stored) = pack.group(offset)?.ok_or_else(gone)?;
+        // Kept by its place, not by its address: a good copy in another pack
+        // says nothing about this one.
+        let place = blake3::Hasher::new_derive_key("antara cache v1 group")
+            .update(pack.path.as_os_str().as_encoded_bytes())
+            .update(&offset.to_le_bytes())
+            .finalize();
+        let place = Hash(*place.as_bytes());
         let recent = || self.bases.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(content) = recent().get(&hash) {
+        if let Some(content) = recent().get(&place) {
             return Ok(content);
         }
         let bad = || Error::Corrupt(format!("{}: group {hash} is damaged", pack.path.display()));
-        if len > MAX_GROUP {
-            return Err(bad());
-        }
+
         let data = pack.group_data(offset, stored)?.ok_or_else(gone)?;
         let content = delta::decompress(&data, &[], len).map_err(|_| bad())?;
         if group_hash(&content) != hash {
             return Err(bad());
         }
         let content = Arc::new(content);
-        recent().add(hash, content.clone());
+        recent().add(place, content.clone());
         Ok(content)
     }
 
@@ -332,10 +334,46 @@ impl Store {
             .collect())
     }
 
-    /// Whether a blob and all its chunks are present.
+    /// Whether a blob and all its chunks are present, with all that they are
+    /// based on. Does not verify them.
     pub(crate) fn has_file(&self, hash: &Hash) -> bool {
-        self.blob(hash)
-            .is_ok_and(|blob| blob.chunks.iter().all(|c| self.has(c)))
+        let Ok(packs) = self.packs() else {
+            return false;
+        };
+        let mut known = HashSet::new();
+        self.blob(hash).is_ok_and(|blob| {
+            blob.chunks
+                .iter()
+                .all(|c| self.has_whole(&packs, c, &mut known, &mut vec![]))
+        })
+    }
+
+    /// Whether an object and its bases are present. `known` holds those that
+    /// are, `above` those that need this one.
+    fn has_whole(
+        &self,
+        packs: &Packs,
+        hash: &Hash,
+        known: &mut HashSet<Hash>,
+        above: &mut Vec<Hash>,
+    ) -> bool {
+        if known.contains(hash) || self.path(hash).is_file() {
+            return true;
+        }
+        if above.contains(hash) || above.len() > MAX_READS {
+            return false;
+        }
+        above.push(*hash);
+        let whole = packs.iter().any(|pack| match pack.base(hash, DELTA) {
+            Ok(Some(None)) => true,
+            Ok(Some(Some(base))) => self.has_whole(packs, &base, known, above),
+            _ => false,
+        });
+        above.pop();
+        if whole {
+            known.insert(*hash);
+        }
+        whole
     }
 
     /// Number of pack files.
@@ -514,11 +552,13 @@ impl Batch<'_> {
         self.held.push((hash, object));
         if self.held.len() >= PACK_OBJECTS || self.bytes >= PACK_BYTES {
             let store = self.store;
-
             let new = || PackWriter::new(&store.packs, &store.tmp);
             let packs = self.packs.get_or_insert_with(new);
             for (hash, object) in self.held.drain(..) {
                 packs.put(&hash, &object)?;
+            }
+            if packs.size() >= MAX_PACK {
+                packs.finish()?;
             }
             self.bytes = 0;
         }

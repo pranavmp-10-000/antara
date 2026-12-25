@@ -32,7 +32,7 @@ const GROUP: u8 = 0;
 const ENTRY: usize = 48;
 
 /// Size at which a new pack is started.
-const MAX_PACK: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_PACK: u64 = 256 * 1024 * 1024;
 
 /// An object as it is stored, loose or packed.
 pub(crate) struct Stored {
@@ -124,22 +124,44 @@ impl Pack {
             let Some(hash) = Hash::from_slice(&entry[..32]) else {
                 continue;
             };
-            let mut head = [0; 2];
-            let mut base = [0; 32];
-            let at = u64_at(entry, 32);
-            file.seek(SeekFrom::Start(at))
-                .and_then(|_| file.read_exact(&mut head))
-                .map_err(Error::io(&self.path))?;
-            if head[1] == delta {
-                file.seek(SeekFrom::Start(at + RECORD as u64))
-                    .and_then(|_| file.read_exact(&mut base))
-                    .map_err(Error::io(&self.path))?;
-            } else if !whole.contains(&head[1]) {
+            let (encoding, base) = self.base_at(&mut file, u64_at(entry, 32), delta)?;
+            if base.is_none() && !whole.contains(&encoding) {
                 return Ok(None);
             }
-            out.insert(hash, (head[1] == delta).then_some(Hash(base)));
+            out.insert(hash, base);
         }
         Ok(Some(out))
+    }
+
+    /// The base of one object, `Some(None)` if it is stored whole; `None` if
+    /// it is not here.
+    pub fn base(&self, hash: &Hash, delta: u8) -> Result<Option<Option<Hash>>> {
+        let Some((offset, _)) = self.find(hash) else {
+            return Ok(None);
+        };
+        let mut file = File::open(&self.path).map_err(Error::io(&self.path))?;
+        Ok(Some(self.base_at(&mut file, offset, delta)?.1))
+    }
+
+    /// Encoding and base of the record at `offset`.
+    fn base_at(&self, file: &mut File, offset: u64, delta: u8) -> Result<(u8, Option<Hash>)> {
+        let mut head = [0; RECORD + 32];
+        // The offset comes from a file, so it can be anything.
+        let left = usize::try_from(self.len.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let size = left.min(head.len());
+        if size < RECORD {
+            let path = self.path.display();
+            return Err(Error::Corrupt(format!(
+                "{path}: a record reaches past the end"
+            )));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut head[..size]))
+            .map_err(Error::io(&self.path))?;
+        let base = (head[1] == delta)
+            .then(|| Hash::from_slice(&head[RECORD..]))
+            .flatten();
+        Ok((head[1], base))
     }
 
     /// Address, length and compressed length of the group whose record is at
@@ -281,9 +303,6 @@ impl Current {
         self.len += bytes.len() as u64;
         self.file.write_all(bytes).map_err(Error::io(&self.temp))
     }
-}
-
-impl Current {
     fn record(&mut self, hash: &Hash, object: &Stored) -> Result<()> {
         let mut head = vec![object.kind, object.encoding];
         head.extend_from_slice(&object.len.to_le_bytes());
@@ -342,11 +361,13 @@ impl PackWriter {
         Ok(())
     }
 
+    /// Size of the pack that is being written, in bytes.
+    pub fn size(&self) -> u64 {
+        self.current.as_ref().map_or(0, |c| c.len)
+    }
+
     /// The pack that takes the next record.
     fn current(&mut self) -> Result<&mut Current> {
-        if self.current.as_ref().is_some_and(|c| c.len >= MAX_PACK) {
-            self.finish()?;
-        }
         let new = match self.current.take() {
             Some(current) => current,
             None => {

@@ -13,6 +13,7 @@ publish = false
 antara-core = { path = "crates/antara-core" }
 antara-kicad = { path = "crates/antara-kicad" }
 antara-solidcraft = { path = "crates/antara-solidcraft" }
+antara-step = { path = "crates/antara-step" }
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
 fastcdc = "4"

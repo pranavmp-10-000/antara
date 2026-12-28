@@ -8,6 +8,7 @@ use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
 use antara_solidcraft::UNKNOWN;
+use antara_step::{SHAPE, UNCHANGED};
 
 use crate::geometry::SAME;
 use crate::text::line;
@@ -161,10 +162,14 @@ pub fn json(body: Value) -> String {
     format!("{out:#}\n")
 }
 
-/// Whether to show a record. That the geometry is the same is only noted if
-/// someone asked.
+/// Whether a record says that the geometry is the same. It is no change, but
+/// worth telling.
+fn says_same(r: &Record) -> bool {
+    matches!(r.field.as_deref(), Some(SAME | UNCHANGED))
+}
+
 fn visible(r: &Record, shown: &BTreeSet<Class>) -> bool {
-    shown.contains(&r.class) || r.field.as_deref() == Some(SAME)
+    shown.contains(&r.class) || says_same(r)
 }
 
 /// Name of the object with its kind where the name alone is not clear.
@@ -180,6 +185,9 @@ pub fn label(r: &Record) -> String {
 
 /// `n` things of a kind: "2 sketches".
 fn count(n: usize, kind: &str) -> String {
+    if let Some(stem) = kind.strip_suffix("body").filter(|_| n != 1) {
+        return format!("{n} {stem}bodies");
+    }
     let end = match kind {
         _ if n == 1 => "",
         _ if kind.ends_with("ch") || kind.ends_with('s') => "es",
@@ -224,6 +232,7 @@ pub fn sentence(r: &Record) -> String {
             format!("may have changed: it uses {}", new.unwrap_or_default())
         }
         (_, SAME) => "no difference measured in volume, area, size, faces or centre of mass".into(),
+        (_, UNCHANGED) => UNCHANGED.into(),
         (_, "formatting") => "saved again without a design change".into(),
         (_, "unexplained") => "changed in a way Antara cannot explain; see --raw".into(),
         (_, "id") => "has a new ID".into(),
@@ -235,6 +244,13 @@ pub fn sentence(r: &Record) -> String {
             format!("{} {field} changed", new.unwrap_or_default())
         }
         _ => match (&r.old, &r.new) {
+            (Some(Field::Int(0)), Some(Field::Int(0))) if field == SHAPE => {
+                "shape changed: the same faces with other edges".into()
+            }
+            (Some(Field::Int(a)), Some(Field::Int(b))) if field == SHAPE => {
+                let count = |n: &i64| count(usize::try_from(*n).unwrap_or(0), "face");
+                format!("shape changed: {} replaced by {}", count(a), count(b))
+            }
             (Some(Field::Digest(_)), _) | (_, Some(Field::Digest(_))) => {
                 format!("{field} changed")
             }
@@ -304,7 +320,7 @@ fn hidden(records: &[Record], shown: &BTreeSet<Class>) -> Vec<String> {
     let count = |c: &Class| {
         records
             .iter()
-            .filter(|r| r.class == *c && r.field.as_deref() != Some(SAME))
+            .filter(|r| r.class == *c && !says_same(r))
             .map(weight)
             .sum::<usize>()
     };
@@ -465,7 +481,7 @@ pub fn compact_record(r: &Record) -> String {
         (Kind::Add, "" | "part" | "content") => show(&r.new).unwrap_or_default(),
         (Kind::Delete, "" | "part" | "content") => show(&r.old).unwrap_or_default(),
         (_, "formatting" | "id" | "unexplained") => field.to_owned(),
-        (_, SAME) => word(field),
+        (_, SAME | UNCHANGED) => word(field),
         (_, "unreadable") => format!("unreadable {}", show(&r.new).unwrap_or_default()),
         (_, "not compared") => format!("not-compared {}", show(&r.new).unwrap_or_default()),
         (_, "rerouted") => format!(
@@ -568,7 +584,13 @@ pub fn summary(records: &[&Record]) -> String {
     } else if words.is_empty() && records.iter().any(|r| r.object_kind != "file") {
         let cosmetic = records.iter().any(|r| r.class == Class::Cosmetic);
         words.push(
-            if cosmetic {
+            if records
+                .iter()
+                .any(|r| r.field.as_deref() == Some(UNCHANGED))
+                && !cosmetic
+            {
+                UNCHANGED
+            } else if cosmetic {
                 "only cosmetic"
             } else {
                 "only metadata"

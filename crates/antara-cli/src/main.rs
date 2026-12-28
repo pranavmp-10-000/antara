@@ -137,6 +137,28 @@ enum Command {
         #[arg(long)]
         staged: bool,
     },
+    /// Lock files that cannot be merged, such as STEP files; without files, list the locks
+    ///
+    /// Nobody else can then commit a change to them. Locks are local to this repository for now.
+    Lock {
+        /// Files
+        paths: Vec<PathBuf>,
+        /// Who locks them, as "Name <email>"
+        #[arg(long, env = "ANTARA_AUTHOR")]
+        author: Option<String>,
+    },
+    /// Unlock files
+    Unlock {
+        /// Files
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Unlock files that someone else locked
+        #[arg(short, long)]
+        force: bool,
+        /// Who unlocks them, as "Name <email>"
+        #[arg(long, env = "ANTARA_AUTHOR")]
+        author: Option<String>,
+    },
     /// Pack the stored objects to save space
     Gc {
         /// Also delete objects that no branch, HEAD or staged file needs

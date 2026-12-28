@@ -264,9 +264,9 @@ fn stat_context_and_show() {
 #[test]
 fn unreadable_and_unknown_files_are_reported() {
     let s = repo(&pair());
-    s.write("part.step", "v1");
-    s.commit("step");
-    s.write("part.step", "v2, longer");
+    s.write("part.sldprt", "v1");
+    s.commit("part");
+    s.write("part.sldprt", "v2, longer");
     s.write("main.kicad_sch", "(kicad_sch (");
     let diff = s.ok(&["diff"]);
     assert!(

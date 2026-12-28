@@ -15,6 +15,7 @@ mod gc;
 mod hash;
 pub mod history;
 mod index;
+pub mod locks;
 pub mod model;
 pub mod object;
 mod pack;

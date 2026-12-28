@@ -77,3 +77,25 @@ In the second row, 15 designs link to another file by a relative path, which cha
 | `vme-wren` | 70 MB | 0.95 s | 0.15 s | 0.7 GB |
 
 The gate of phase 4 is 2 s and 0.2 s for a board of 20 MB.
+
+## STEP files
+
+**Exporting again.** Measured on 2026-12-28 on the 119 STEP files in the [SolidCraft repository](https://github.com/tangency-labs/solidcraft), most of them small and many deliberately malformed. Each was opened with a CAD kernel and exported from there; the second file of each row was compared with the first. OpenCascade 8.0.1, the kernel of FreeCAD, KiCad and CadQuery, stands for those programs; they were not tested themselves. It opened and exported 83 of the files with the script used.
+
+| Second file | Files | Reported as a change |
+| --- | --- | --- |
+| Original with other numbers and in another order | 119 | 0 |
+| SolidCraft 0.72.0, exported twice | 119 | 0 |
+| OpenCascade, exported twice | 83 | 0 |
+| OpenCascade, its own export opened and exported again | 83 | 8 |
+| SolidCraft, its own export opened and exported again | 119 | 119 |
+
+In the fourth row, OpenCascade split or merged faces of two files and lost or rewrote annotations in two. In the other four it wrote the same curve in another form, such as a closed spline with more knots, which Antara cannot tell from an edit. In the last row, SolidCraft puts what it opens into a new component named after the file, and Antara reports that component.
+
+**Edits.** A test changes the coordinates of every corner and spline point, and every radius, of two files by 0.001, one at a time: each is reported. `solidcraft-cli` alone finds no difference if two holes move apart by the same distance; the diff does.
+
+**Speed.** `antara diff` on a file of 113 MB with 3500 bodies (made for this test, copies of one plate), after one of them got holes that are 0.002 mm wider. *Again* uses what the first run kept.
+
+| First | Again | Peak memory, first |
+| --- | --- | --- |
+| 2.3 s | 0.3 s | 0.4 GB |

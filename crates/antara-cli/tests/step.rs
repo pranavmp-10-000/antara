@@ -84,6 +84,20 @@ fn edits_and_history_speak_of_parts() {
 }
 
 #[test]
+fn the_history_of_a_part_has_the_shape_of_its_bodies() {
+    let s = Sandbox::new();
+    s.write("a.step", fixture("solidcraft"));
+    s.commit("first");
+    s.write("a.step", fixture("solidcraft-wall"));
+    let diff = s.ok(&["diff"]);
+    assert!(diff.contains("body bracket/Body1  shape changed"), "{diff}");
+    assert_eq!(s.ok(&["diff", "--item", "bracket"]), diff);
+    s.commit("thicker wall");
+    let log = s.ok(&["log", "--item", "bracket"]);
+    assert!(log.contains("thicker wall"), "{log}");
+}
+
+#[test]
 fn a_file_that_is_cut_off_is_said_to_be_one() {
     let s = Sandbox::new();
     s.write("a.step", fixture("occ"));

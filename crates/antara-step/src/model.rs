@@ -65,6 +65,10 @@ pub struct Use {
     /// Where it is; `None` if the file says so in a way that is not
     /// understood.
     pub place: Option<Place>,
+    /// Which one it is in drawings and parts lists; often empty.
+    pub designator: String,
+    /// What the file says about this use; often empty.
+    pub description: String,
 }
 
 /// A part or assembly.
@@ -200,12 +204,42 @@ struct Units {
     angle: f64,
 }
 
+/// What a number of a curve or surface measures.
+#[derive(Clone, Copy)]
+enum Size {
+    Length,
+    Angle,
+    /// Length of a vector that something is a multiple of.
+    Step,
+}
+
+/// Which parameters of a curve or surface depend on the units of the file.
+fn sizes(kind: &str) -> &'static [(usize, Size)] {
+    use Size::{Angle, Length, Step};
+    match kind {
+        "VECTOR" => &[(2, Step)],
+        "CIRCLE"
+        | "PARABOLA"
+        | "OFFSET_CURVE_3D"
+        | "OFFSET_SURFACE"
+        | "CYLINDRICAL_SURFACE"
+        | "SPHERICAL_SURFACE" => &[(2, Length)],
+        "ELLIPSE" | "HYPERBOLA" | "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => {
+            &[(2, Length), (3, Length)]
+        }
+        "CONICAL_SURFACE" => &[(2, Length), (3, Angle)],
+        _ => &[],
+    }
+}
+
 /// Collects what makes up an item.
 #[derive(Default)]
 struct Draft {
     tag: String,
     points: Vec<Point>,
     numbers: Vec<f64>,
+    /// Whether something in it ends at a parameter.
+    trimmed: bool,
 }
 
 impl Draft {
@@ -313,6 +347,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Marks an entity that says nothing about the design. What a date, person
+    /// or approval is assigned to is not marked: it can be anything.
+    fn noise(&mut self, id: u64) {
+        let kind = self.file.kind(id);
+        let assigns = kind.ends_with("_ASSIGNMENT") || kind.starts_with("CC_DESIGN_");
+        match self.file.get(id) {
+            Ok(entity) if assigns => {
+                self.mark(id);
+                let params = entity.parts.iter().flat_map(|(_, params)| params);
+                for below in params.filter_map(Param::id) {
+                    self.flood(below);
+                }
+            }
+            _ => self.flood(id),
+        }
+    }
+
     fn model(mut self) -> Result<Model> {
         let mut found: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
         for id in self.file.ids() {
@@ -336,7 +387,7 @@ impl<'a> Reader<'a> {
         }
         let all = |kind: &str| found.get(kind).cloned().unwrap_or_default();
         for noise in NOISE.iter().flat_map(|kind| all(kind)) {
-            self.flood(noise);
+            self.noise(noise);
         }
 
         // Representations that belong to the same part.
@@ -459,6 +510,8 @@ impl<'a> Reader<'a> {
                             name,
                             part: child,
                             place,
+                            designator: String::new(),
+                            description: String::new(),
                         });
                     }
                     _ => drop(self.unknown.insert(item)),
@@ -492,6 +545,8 @@ impl<'a> Reader<'a> {
                     name: text(&entity, 1),
                     part: child,
                     place,
+                    designator: text(&entity, 5),
+                    description: text(&entity, 2),
                 });
             }
         }
@@ -822,6 +877,8 @@ impl<'a> Reader<'a> {
             return Err(format!("#{id} is not a face that Antara knows"));
         };
         let mut tags = Vec::new();
+        let mut sides = Vec::new();
+        let mut turns: [Vec<f64>; 3] = Default::default();
         let mut middle = ([0.0; 3], 0.0);
         let mut touch = |point: Point| middle = (add(middle.0, point), middle.1 + 1.0);
         let bounds = ids(entity.get(1));
@@ -866,14 +923,21 @@ impl<'a> Reader<'a> {
                         let (a, b) = (self.point(*corner, units)?, self.point(next, units)?);
                         around = add(around, cross(a, sub(b, a)));
                         let side = sub(b, a);
-                        draft.numbers.push(dot(side, side).sqrt());
+                        sides.push(dot(side, side).sqrt());
                     }
-                    draft.numbers.sort_by(f64::total_cmp);
-                    draft.numbers.extend(around);
+                    for (all, n) in turns.iter_mut().zip(around) {
+                        all.push(n);
+                    }
                     tags.push(corners.len() as u64);
                 }
                 kind => return Err(format!("unknown outline {kind}")),
             }
+        }
+        // The order of the outlines does not matter. Each list is sorted by
+        // itself, so that rounding cannot swap numbers that differ.
+        for mut all in [sides].into_iter().chain(turns) {
+            all.sort_by(f64::total_cmp);
+            draft.numbers.extend(all);
         }
         tags.sort_unstable();
         draft.tag += &format!("{} {tags:?} ", bounds.len());
@@ -1072,7 +1136,34 @@ impl<'a> Reader<'a> {
             _ => {
                 for (kind, params) in self.get(id)?.parts {
                     draft.tag += kind;
-                    self.params(&params, units, draft, depth)?;
+                    draft.trimmed |= kind.contains("TRIMMED");
+                    let sizes = sizes(kind);
+                    if sizes.is_empty() {
+                        self.params(&params, units, draft, depth)?;
+                        continue;
+                    }
+                    for (n, param) in params.iter().enumerate() {
+                        let size = sizes.iter().find(|s| s.0 == n).map(|s| s.1);
+                        match (size, param.number()) {
+                            (Some(Size::Length), Some(n)) => {
+                                draft.numbers.push(n * units.length);
+                            }
+                            (Some(Size::Angle), Some(n)) => {
+                                draft.numbers.push(n * units.angle * DIRECTION);
+                            }
+                            // How long it is only matters where a curve or
+                            // surface ends at a multiple of it.
+                            (Some(Size::Step), Some(n)) => {
+                                if draft.trimmed {
+                                    draft.numbers.push(n * units.length);
+                                }
+                            }
+                            _ => {
+                                let param = std::slice::from_ref(param);
+                                self.params(param, units, draft, depth)?;
+                            }
+                        }
+                    }
                 }
             }
         }

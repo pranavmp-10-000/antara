@@ -10,7 +10,7 @@ use crate::shape::{Item, Point};
 
 /// Name of the cache. Another one is needed when the same file would give
 /// another model.
-pub const NAME: &str = "step-1";
+pub const NAME: &str = "step-2";
 
 /// The known names in [`Part::info`].
 const INFO: [&str; 3] = ["number", "description", "version"];
@@ -156,6 +156,8 @@ fn part(part: &Part) -> Value {
             u.name.as_str().into(),
             Value::Int(u.part as i64),
             bytes(place.map(|n| n.to_le_bytes())),
+            u.designator.as_str().into(),
+            u.description.as_str().into(),
         ])
     };
     Value::Array(vec![
@@ -172,7 +174,7 @@ fn read_part(value: &Value) -> Option<Part> {
     };
     let info = INFO.into_iter().zip(info.as_array()?);
     let usage = |value: &Value| {
-        let [name, part, place] = value.as_array()? else {
+        let [name, part, place, designator, description] = value.as_array()? else {
             return None;
         };
         let place = match place.as_bytes()? {
@@ -186,6 +188,8 @@ fn read_part(value: &Value) -> Option<Part> {
             name: text(name)?,
             part: size(part)?,
             place,
+            designator: text(designator)?,
+            description: text(description)?,
         })
     };
     Some(Part {

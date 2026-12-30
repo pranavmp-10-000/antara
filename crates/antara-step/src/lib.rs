@@ -10,7 +10,7 @@ pub mod part21;
 #[allow(missing_docs)]
 pub mod shape;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use antara_core::Result;
 use antara_core::change::{Class, Field, Kind, Record};
@@ -90,7 +90,7 @@ fn read_both(old: &Source, new: &Source, path: &str) -> Result<(Side, Side)> {
 
 impl Driver for Step {
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn handles(&self, path: &str) -> bool {
@@ -152,36 +152,67 @@ struct Label {
     key: Option<String>,
 }
 
-fn label(names: &[&str]) -> Vec<Label> {
-    let mut count: HashMap<&str, usize> = HashMap::new();
-    let next = names.iter().map(|name| {
-        let n = count.entry(name).or_default();
-        *n += 1;
-        Label {
-            name: numbered(name, *n),
-            key: None,
+/// Gives things with the same name different ones.
+struct Names<'a> {
+    /// Names that things really have, so that none is made up twice.
+    real: HashSet<&'a str>,
+    count: HashMap<&'a str, usize>,
+}
+
+impl<'a> Names<'a> {
+    fn new(real: impl IntoIterator<Item = &'a str>) -> Self {
+        Names {
+            real: real.into_iter().collect(),
+            count: HashMap::new(),
         }
+    }
+
+    fn next(&mut self, name: &'a str) -> String {
+        let n = self.count.entry(name).or_default();
+        loop {
+            *n += 1;
+            let out = numbered(name, *n);
+            if *n == 1 || !self.real.contains(out.as_str()) {
+                return out;
+            }
+        }
+    }
+}
+
+fn label(names: &[&str]) -> Vec<Label> {
+    let mut all = Names::new(names.iter().copied());
+    let next = names.iter().map(|name| Label {
+        name: all.next(name),
+        key: None,
     });
     next.collect()
 }
 
 /// Labels both sides so that things that belong together have the same name,
 /// or the same key if they were renamed. `pairs` has the place on the old side
-/// for each new one.
-fn label_both(old: &[&str], new: &[&str], pairs: &[Option<usize>]) -> (Vec<Label>, Vec<Label>) {
-    let mut after = label(new);
+/// for each new one. `owner` tells the keys of different lists apart.
+fn label_both(
+    owner: &str,
+    old: &[&str],
+    new: &[&str],
+    pairs: &[Option<usize>],
+) -> (Vec<Label>, Vec<Label>) {
+    let mut names = Names::new(old.iter().chain(new).copied());
+    let mut after: Vec<Label> = new
+        .iter()
+        .map(|name| Label {
+            name: names.next(name),
+            key: None,
+        })
+        .collect();
     let mut before: Vec<Option<Label>> = vec![None; old.len()];
     let mut keys: Vec<Option<String>> = vec![None; old.len()];
-    let mut count: HashMap<&str, usize> = HashMap::new();
-    for name in new {
-        *count.entry(name).or_default() += 1;
-    }
     let pairs = pairs.iter().enumerate();
     for (n, at) in pairs.filter_map(|(n, p)| Some((n, (*p)?))) {
         if old[at] == new[n] {
             before[at] = Some(after[n].clone());
         } else {
-            keys[at] = Some(format!("pair {n}"));
+            keys[at] = Some(format!("pair {owner}/{n}"));
             after[n].key.clone_from(&keys[at]);
         }
     }
@@ -190,11 +221,9 @@ fn label_both(old: &[&str], new: &[&str], pairs: &[Option<usize>]) -> (Vec<Label
         .zip(old)
         .zip(keys)
         .map(|((label, name), key)| {
-            label.unwrap_or_else(|| {
-                let n = count.entry(name).or_default();
-                *n += 1;
-                let name = numbered(name, *n);
-                Label { name, key }
+            label.unwrap_or_else(|| Label {
+                name: names.next(name),
+                key,
             })
         });
     (before.collect(), after)
@@ -504,6 +533,18 @@ fn objects(model: &Model, labels: &Labels) -> Vec<Object> {
                 fields.insert("position".into(), (Class::Placement, position(&place[3])));
                 fields.insert("rotation".into(), (Class::Placement, rotation(place)));
             }
+            for (name, value) in [
+                ("reference designator", &usage.designator),
+                ("description", &usage.description),
+            ] {
+                if !value.trim().is_empty() {
+                    let class = match name {
+                        "description" => Class::Metadata,
+                        _ => Class::Functional,
+                    };
+                    fields.insert(name.into(), (class, Field::Text(value.clone())));
+                }
+            }
             let id = format!("occurrence:{}/{}", own.name, label.name);
             out.push(Object {
                 fields,
@@ -586,6 +627,11 @@ fn shares_name(old: &Model, new: &Model, a: usize, b: usize) -> bool {
     old.parts.iter().any(|p| p.name == *now) || new.parts.iter().any(|p| p.name == *was)
 }
 
+/// Whether something on either side has no counterpart.
+fn unpaired(old: usize, pairs: &[Option<usize>]) -> bool {
+    old != pairs.len() || pairs.iter().any(Option::is_none)
+}
+
 /// Compares two versions of a file.
 pub fn compare(path: &str, old: Option<Model>, new: Option<Model>) -> Vec<Record> {
     let (old, mut new) = match (old, new) {
@@ -593,24 +639,27 @@ pub fn compare(path: &str, old: Option<Model>, new: Option<Model>) -> Vec<Record
         (a, b) => {
             let side = |m: Option<Model>| m.map_or(vec![], |m| objects(&m, &Labels::of(&m)));
             let (a, b) = (side(a), side(b));
-            return finish(path, &a, &b);
+            return finish(path, &a, &b, vec![]);
         }
     };
     let parts = align_parts(&old, &new);
-    let (before, after) = label_both(&part_names(&old), &part_names(&new), &parts);
+    let (before, after) = label_both("", &part_names(&old), &part_names(&new), &parts);
     let mut a = Labels::of(&old);
     let mut b = Labels::of(&new);
     (a.parts, b.parts) = (before, after);
     let old_names: Vec<String> = a.parts.iter().map(|l| l.name.clone()).collect();
 
     let mut extra = Vec::new();
-    let mut reshaped = false;
+    // Whether things came, went or changed so that the places of others in the
+    // file say nothing.
+    let mut reshaped = unpaired(old.parts.len(), &parts);
     for (n, at) in parts
         .iter()
         .enumerate()
         .filter_map(|(n, p)| Some((n, (*p)?)))
     {
         let (part, was) = (&mut new.parts[n], &old.parts[at]);
+        let owner = n.to_string();
         let bodies = align(
             (&was.bodies, &body_names(was)),
             (&part.bodies, &body_names(part)),
@@ -620,7 +669,9 @@ pub fn compare(path: &str, old: Option<Model>, new: Option<Model>) -> Vec<Record
                 alike: &alike,
             },
         );
-        (a.bodies[at], b.bodies[n]) = label_both(&body_names(was), &body_names(part), &bodies);
+        (a.bodies[at], b.bodies[n]) =
+            label_both(&owner, &body_names(was), &body_names(part), &bodies);
+        reshaped |= unpaired(was.bodies.len(), &bodies);
         for (m, before) in bodies
             .iter()
             .enumerate()
@@ -645,7 +696,8 @@ pub fn compare(path: &str, old: Option<Model>, new: Option<Model>) -> Vec<Record
                 alike: &same,
             },
         );
-        (a.uses[at], b.uses[n]) = label_both(&use_names(was), &use_names(part), &uses);
+        (a.uses[at], b.uses[n]) = label_both(&owner, &use_names(was), &use_names(part), &uses);
+        reshaped |= unpaired(was.uses.len(), &uses);
         for (m, before) in uses
             .iter()
             .enumerate()
@@ -696,8 +748,7 @@ pub fn compare(path: &str, old: Option<Model>, new: Option<Model>) -> Vec<Record
         }
     }
     let after = objects(&new, &b);
-    let mut out = finish(path, &before, &after);
-    out.extend(extra);
+    let mut out = finish(path, &before, &after, extra);
     for record in &mut out {
         // The name of a body has no meaning outside the file.
         if record.kind == Kind::Rename && record.object_kind == "body" {
@@ -720,8 +771,19 @@ pub fn compare(path: &str, old: Option<Model>, new: Option<Model>) -> Vec<Record
 }
 
 /// Records for objects and their fields, with the parts they belong to.
-fn finish(path: &str, before: &[Object], after: &[Object]) -> Vec<Record> {
+/// `extra` has more records about objects in `after`.
+fn finish(path: &str, before: &[Object], after: &[Object], mut extra: Vec<Record>) -> Vec<Record> {
     let mut out = records(path, &matching(before, after));
+    if !extra.is_empty() {
+        let reads: HashMap<&str, &Vec<String>> =
+            after.iter().map(|o| (o.id.as_str(), &o.reads)).collect();
+        for record in &mut extra {
+            if let Some(reads) = reads.get(record.object.as_str()) {
+                record.reads.clone_from(reads);
+            }
+        }
+        out.append(&mut extra);
+    }
     for record in &mut out {
         // Lets the history of a part include its bodies and where it is used.
         // The assembly that uses it comes first and is left out.

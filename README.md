@@ -2,7 +2,7 @@
 
 Version control for hardware design files: KiCad, SolidCraft and STEP. Antara keeps Git's model (commits, branches, merges, remotes) and adds storage built for large binaries, plus diffs and merges that work on parts, nets and features instead of lines.
 
-**Status: early development.** Local history works for any file, and Antara explains changes to KiCad schematics and boards and to SolidCraft designs. STEP comes next; the [roadmap](docs/ROADMAP.md) lists each phase and how to try it. The storage format may still change.
+**Status: early development.** Local history works for any file, and Antara explains changes to KiCad schematics and boards, SolidCraft designs and STEP files. Merging comes next; the [roadmap](docs/ROADMAP.md) lists each phase and how to try it. The storage format may still change.
 
 The name is the Kannada word ಅಂತರ (*antara*), meaning difference.
 
@@ -45,6 +45,18 @@ If `kicad-cli` is not on `PATH`, set `ANTARA_KICAD_CLI` to it. Moved symbols and
 Large files are split into chunks, so a small edit to a big STEP file costs kilobytes. `antara gc` packs the store and keeps old versions as differences ([benchmarks](docs/benchmarks.md)); `antara diff --raw` compares lines and bytes.
 
 SolidCraft designs work the same way: `antara diff` lists parameters with what follows from them, features, sketches, components and joints. `antara diff --geometry` also measures the bodies of both versions with `solidcraft-cli`; set `ANTARA_SOLIDCRAFT_CLI` if it is not on `PATH`.
+
+For STEP files, `antara diff` lists parts that came, went or moved, and bodies whose shape changed. It compares the geometry itself, so a file that was only exported again shows "no geometric change". `--geometry` adds volumes and areas, here too with `solidcraft-cli`.
+
+STEP files cannot be merged, so lock one while you work on it:
+
+```sh
+antara lock frame.step       # nobody else can commit a change to it
+antara lock                  # list the locks
+antara unlock frame.step     # --force for a lock of someone else
+```
+
+Locks are local to a repository until remotes exist: they help people, scripts and agents that share one working copy. The owner is `ANTARA_AUTHOR`.
 
 KiCad backups, caches and lock files are ignored by default. Add your own patterns to `.antaraignore`, in `.gitignore` syntax.
 

@@ -10,6 +10,7 @@ use antara_core::repo::{Change, Snapshot};
 use antara_core::{Error, REPO_DIR, Repo, Result, is_under};
 use antara_solidcraft::SolidCraft;
 use antara_solidcraft::geometry::{Report, compare};
+use antara_step::Step;
 
 /// Field that says that the geometry is the same.
 pub const SAME: &str = "same geometry";
@@ -41,14 +42,20 @@ fn evaluate(
         return Ok(Ok(report));
     }
     let content = source.read(path)?.unwrap_or_default();
-    let extension = path.rsplit('.').next().unwrap_or("sc");
+    let extension = path.rsplit('.').next().unwrap_or("sc").to_ascii_lowercase();
     let file = work.join(format!("design.{extension}"));
     std::fs::write(&file, content).map_err(Error::io(&file))?;
     // Features that fail are part of the result.
     let out = run(&["eval".as_ref(), file.as_ref(), "--allow-errors".as_ref()])?;
-    let report = Report::read(&out.stdout).filter(|_| out.status.success());
+    let mut json = out.stdout;
+    if Step.handles(path) {
+        // Bodies of parts that are used twice are named after the file.
+        let text = String::from_utf8_lossy(&json);
+        json = text.replace("(design:1/", "(").into_bytes();
+    }
+    let report = Report::read(&json).filter(|_| out.status.success());
     if report.is_some() {
-        source.cache(cache, path, &out.stdout);
+        source.cache(cache, path, &json);
     }
     Ok(report.ok_or_else(|| {
         let said = String::from_utf8_lossy(&out.stderr);
@@ -69,7 +76,10 @@ pub fn records(
     let designs: Vec<String> = repo
         .changes(old, new)
         .into_iter()
-        .filter(|(path, change)| *change == Change::Modified && SolidCraft.handles(path))
+        .filter(|(path, change)| {
+            let known = SolidCraft.handles(path) || Step.handles(path);
+            *change == Change::Modified && known
+        })
         .map(|(path, _)| path)
         .filter(|path| files.is_empty() || files.iter().any(|f| is_under(path, f)))
         .collect();
@@ -111,16 +121,26 @@ fn compare_all(
     let mut out = Vec::new();
     for path in designs {
         let (a, b) = (Source::new(repo, old), Source::new(repo, new));
-        let renamed = SolidCraft::renamed_bodies(&a, &b, path)?;
-        let partial =
-            SolidCraft::leaves_out_bodies(&a, path)? || SolidCraft::leaves_out_bodies(&b, path)?;
+        // A STEP file has nothing that tells how its bodies were renamed.
+        let is_design = SolidCraft.handles(path);
+        let renamed = match is_design {
+            true => SolidCraft::renamed_bodies(&a, &b, path)?,
+            false => Default::default(),
+        };
+        let partial = is_design
+            && (SolidCraft::leaves_out_bodies(&a, path)?
+                || SolidCraft::leaves_out_bodies(&b, path)?);
         let old = evaluate(&Source::new(repo, old), path, cache, work)?;
         let new = evaluate(&Source::new(repo, new), path, cache, work)?;
         let file = |class| Record::new(Kind::Derived, class, path, "geometry", "geometry", path);
         match (old, new) {
             (Ok(mut old), Ok(new)) => {
                 old.rename_bodies(&renamed);
-                let found = compare(path, &old, &new);
+                let mut found = compare(path, &old, &new);
+                if !is_design {
+                    // A STEP file names no material, so this is only a guess.
+                    found.retain(|r| r.field.as_deref() != Some("mass"));
+                }
                 let failed = old.failed().or(new.failed()).filter(|_| found.is_empty());
                 let why = match failed {
                     Some(name) => Some(format!("{name} fails, so bodies can be missing")),

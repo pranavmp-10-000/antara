@@ -232,9 +232,11 @@ impl Trace {
         if self.is_it(r) {
             return true;
         }
-        // The dimensions of a sketch. Their IDs only mean something in one file.
+        // The dimensions of a sketch, and the bodies and uses of a part. Their
+        // IDs only mean something in one file.
         let mine = |id: &String| self.ids.contains(&(r.file.clone(), id.clone()));
-        if r.object_kind == "dimension" && r.about.iter().any(mine) {
+        let owned = matches!(r.object_kind.as_str(), "dimension" | "body" | "occurrence");
+        if owned && r.about.iter().any(mine) {
             return true;
         }
         // The nets of a part. New automatic names say nothing about it.

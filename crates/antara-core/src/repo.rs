@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::archive::Content;
 use crate::gc::Plan;
 use crate::index::{Clock, Stat, is_under, under};
+use crate::locks::{self, FileLock, Locks};
 use crate::object::{Commit, Kind, Mode, Tree, TreeEntry};
 use crate::refs::{Head, Refs, check_name};
 use crate::store::{Batch, Gc, Store, content_hash, hash_file};
@@ -535,6 +536,17 @@ impl Repo {
         let parent = self.head_commit()?;
         // A commit must never point at content that is not there.
         let committed = self.commit_files(parent.as_ref())?;
+        let locks = self.locks()?;
+        let foreign = locks.iter().find(|(path, lock)| {
+            lock.owner != author && committed.get(*path) != index.entries.get(*path)
+        });
+        if let Some((path, lock)) = foreign {
+            return Err(Error::Refused(format!(
+                "{path} is locked by {}; unstage it with `antara restore --staged`, or wait until \
+                 they unlock it",
+                lock.owner
+            )));
+        }
         let mut new = files
             .iter()
             .filter(|(path, e)| committed.get(*path) != Some(*e));
@@ -569,6 +581,63 @@ impl Repo {
             Head::Detached(_) => self.refs.set_head(&Head::Detached(hash))?,
         }
         Ok(hash)
+    }
+
+    /// Files that someone locked.
+    pub fn locks(&self) -> Result<Locks> {
+        locks::load(&self.dir.join("locks"))
+    }
+
+    fn save_locks(&self, locks: &Locks) -> Result<()> {
+        locks::save(&self.dir.join("tmp"), &self.dir.join("locks"), locks)
+    }
+
+    /// Locks files for `owner`, all or none. Locking one's own again changes
+    /// nothing.
+    pub fn lock_files(&self, paths: &[String], owner: &str, time: i64) -> Result<()> {
+        let _lock = self.lock()?;
+        if owner.trim().is_empty() || owner.contains(char::is_control) {
+            return Err(Error::Invalid(format!("invalid owner: {owner:?}")));
+        }
+        let index = self.index()?;
+        let mut locks = self.locks()?;
+        for path in paths {
+            let file = self.worktree.metadata(path)?.filter(|m| !m.is_dir());
+            if file.is_none() && !index.entries.contains_key(path) {
+                return Err(Error::NotFound(format!("{path:?} is not a file")));
+            }
+            match locks.get(path) {
+                Some(lock) if lock.owner != owner => {
+                    let by = &lock.owner;
+                    return Err(Error::Refused(format!("{path} is already locked by {by}")));
+                }
+                Some(_) => {}
+                None => {
+                    let owner = owner.to_owned();
+                    locks.insert(path.clone(), FileLock { owner, time });
+                }
+            }
+        }
+        self.save_locks(&locks)
+    }
+
+    /// Unlocks files, all or none; those of others only with `force`.
+    pub fn unlock_files(&self, paths: &[String], owner: &str, force: bool) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut locks = self.locks()?;
+        for path in paths {
+            match locks.remove(path) {
+                None => return Err(Error::NotFound(format!("{path:?} is not locked"))),
+                Some(lock) if lock.owner != owner && !force => {
+                    return Err(Error::Refused(format!(
+                        "{path} is locked by {}; use --force to unlock it all the same",
+                        lock.owner
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        self.save_locks(&locks)
     }
 
     /// Commits reachable from `start`, newest first; a commit always comes
@@ -975,6 +1044,7 @@ impl Repo {
             Ok(Head::Branch(_)) => {}
             Err(e) => problems.push(e.to_string()),
         }
+        problems.extend(self.locks().err().map(|e| e.to_string()));
         match self.index() {
             Ok(index) => roots.extend(
                 index

@@ -11,6 +11,7 @@ use antara_core::repo::Snapshot;
 use antara_core::{Error, Repo, Result, is_under};
 use antara_kicad::KiCad;
 use antara_solidcraft::SolidCraft;
+use antara_step::Step;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
@@ -22,8 +23,8 @@ use crate::text::line;
 static KICAD: LazyLock<KiCad> = LazyLock::new(KiCad::default);
 
 /// Every format that Antara understands.
-pub fn drivers() -> [&'static dyn Driver; 2] {
-    [&*KICAD, &SolidCraft]
+pub fn drivers() -> [&'static dyn Driver; 3] {
+    [&*KICAD, &SolidCraft, &Step]
 }
 
 /// Compares two snapshots with every driver.
@@ -89,7 +90,7 @@ pub struct DiffArgs {
     /// Draw before, after and overlay images with kicad-cli
     #[arg(long, conflicts_with_all = ["raw", "stat", "item", "net", "class", "json", "agent"])]
     visual: bool,
-    /// Also compare the bodies of SolidCraft designs, measured by solidcraft-cli
+    /// Also compare the bodies of SolidCraft and STEP files, measured by solidcraft-cli
     #[arg(long, conflicts_with_all = ["raw", "visual"])]
     geometry: bool,
     /// Directory for the images [default: .antara/visual]
@@ -376,6 +377,7 @@ pub fn context(repo: &Repo, output: &Output) -> Result<String> {
         .collect();
     let others: Vec<_> = others.into_iter().map(|f| (f.clone(), '=')).collect();
     files.extend(others);
+    let locks = repo.locks()?;
     if output.format() == Format::Json {
         let file = |(path, change): &(String, char)| {
             let counts: serde_json::Map<String, Value> = Class::ALL
@@ -392,6 +394,10 @@ pub fn context(repo: &Repo, output: &Output) -> Result<String> {
             "unstaged": status.unstaged.len(),
             "untracked": status.untracked.len(),
             "files": files.iter().map(file).collect::<Vec<_>>(),
+            "locks": locks
+                .iter()
+                .map(|(path, lock)| json!({ "path": path, "owner": lock.owner, "time": lock.time }))
+                .collect::<Vec<_>>(),
         })));
     }
     let mut lines = vec![match (&head, &last) {
@@ -413,6 +419,13 @@ pub fn context(repo: &Repo, output: &Output) -> Result<String> {
             }
         }
         lines.push(text);
+    }
+    for (path, lock) in &locks {
+        lines.push(format!(
+            "lock {} {}",
+            render::word(path),
+            render::word(&lock.owner)
+        ));
     }
     if files.is_empty() {
         lines.push("next: antara log -n 5".into());

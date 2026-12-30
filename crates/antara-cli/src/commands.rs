@@ -171,6 +171,27 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
         Command::Diff(args) => out = design::diff(&repo, &args, &paths)?,
         Command::Bom(Bom::Diff(args)) => out = design::bom(&repo, &args, &paths)?,
         Command::Context(output) => out = design::context(&repo, &output)?,
+        Command::Lock { paths: p, .. } if p.is_empty() => {
+            for (path, lock) in repo.locks()? {
+                let (owner, since) = (line(&lock.owner), time(lock.time));
+                let _ = writeln!(out, "{}  {owner}, {since}", line(&path));
+            }
+            if out.is_empty() {
+                out.push_str("Nothing is locked\n");
+            }
+        }
+        Command::Lock { paths: p, author } => {
+            let author = author.unwrap_or_else(default_author);
+            repo.lock_files(&paths(&p)?, &author, now())?;
+        }
+        Command::Unlock {
+            paths: p,
+            force,
+            author,
+        } => {
+            let author = author.unwrap_or_else(default_author);
+            repo.unlock_files(&paths(&p)?, &author, force)?;
+        }
         Command::Gc { prune } => {
             let gc = repo.gc(prune)?;
             let (kept, removed) = (gc.kept, gc.removed);
@@ -353,6 +374,13 @@ fn status(repo: &Repo, out: &mut String) -> Result<()> {
         {
             let _ = writeln!(out, "  {}", line(&path));
         }
+    }
+    let locks = repo.locks()?;
+    if !locks.is_empty() {
+        out.push_str("\nLocked:\n");
+    }
+    for (path, lock) in locks {
+        let _ = writeln!(out, "  {}  by {}", line(&path), line(&lock.owner));
     }
     if status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty() {
         out.push_str("Nothing to commit\n");

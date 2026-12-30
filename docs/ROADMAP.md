@@ -10,8 +10,8 @@ Antara is built in ten phases after the skeleton. Each one ends with something y
 | 3. Schematic diff | "R12 value 10k to 4k7", net changes, BOM diff | KiCad 8+ | Built |
 | 4. Board diff and history | Placement and routing diff, images, `log --item`, `blame` | KiCad 8+ | Built |
 | 5. SolidCraft diff | Parameter and feature diff | SolidCraft | Built |
-| 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | Next |
-| 7. KiCad merge | Object-level merge and `resolve` | KiCad 8+ | |
+| 6. STEP diff and locks | Assembly and geometry diff, local locks | SolidCraft | Built |
+| 7. KiCad merge | Object-level merge and `resolve` | KiCad 8+ | Next |
 | 8. SolidCraft merge | Linked conflicts across parts and files | SolidCraft | |
 | 9. Remotes | `serve`, `clone`, `push`, `pull`, shared locks | Rust | |
 | 10. Adoption | Git import, MCP server, releases | varies | |
@@ -85,9 +85,9 @@ antara fsck
 
 **Build:** the assembly tree from product structure; a geometric fingerprint per solid; "no geometric change" detection; local `lock` and `unlock`.
 
-**Try it:** export the same part to STEP twice and diff the two: Antara should report no geometric change. Then make a hole larger, export again, and check the reported volume difference against your CAD tool.
+**Try it:** export the same part to STEP twice and diff the two: Antara should report no geometric change. Then make a hole larger, export again, and check the volume difference that `antara diff --geometry` reports against your CAD tool. Lock the file with `antara lock`, and try to commit a change to it with another `--author`.
 
-**Gate:** unchanged re-exports from at least two CAD tools report no change, and real edits are never reported as unchanged.
+**Gate:** unchanged re-exports from at least two CAD tools report no change, and real edits are never reported as unchanged. Results are in [benchmarks.md](benchmarks.md#step-files).
 
 **The MVP ends here.** Use Antara on a real project before starting on merge.
 
@@ -129,7 +129,10 @@ Checks made on 2026-12-25 changed some details of the [design](design.md):
 
 - **Smaller phases.** The design's six phases are split so that each can be tested on its own. `branch` moves from the merge phase to phase 1, because `switch` needs it. `blame --item` moves up to phase 4, where its index is built.
 - **Benchmark against plain Git too.** The design says Git stores every version whole. That is true of loose objects and LFS, but packed Git stores deltas and may do well on KiCad text. The benchmark therefore reports both, even if Git wins.
-- **STEP without OpenCascade, if possible.** `solidcraft-cli eval` accepts STEP files, so phase 6 starts by testing whether its measurements are enough for fingerprints. OpenCascade adds a C++ build and an LGPL dependency, so it is the fallback.
+- **STEP without OpenCascade.** Antara reads STEP files itself and compares the faces and edges of each body in space, to 1 nm (or a billionth of a coordinate, if that is more). Measurements alone are not enough: moving two holes apart by the same distance leaves volume, area, size and centre of mass as they were. `diff --geometry` adds the measurements of `solidcraft-cli`, which accepts STEP files; plain `diff` needs no other program.
+- **What a STEP diff ignores:** the header, numbering and order of entities, people, dates and approvals, the stated accuracy, curves in the coordinates of a surface, the length of a vector that only gives a direction, and geometry that no shape uses. Data that Antara does not understand, such as tolerances, is compared as a whole, and a difference is reported by its type.
+- **The same shape written in another way counts as a change,** for example a cylinder that became a spline or a face that was split. `--geometry` then tells whether anything measurable changed.
+- **Locks are enforced by `commit`.** It refuses a change to a file that someone else locked. Any file can be locked. The owner is the author name, which nobody checks until there is a server.
 - **KiCad 8 or newer.** ERC and DRC from the command line need it. Ubuntu 24.04 packages version 7, so use the KiCad PPA.
 - **Exact `.sc` rebuild works, member by member.** Antara unpacks a member only if packing it again with one fixed encoder gives the same bytes, and stores it as it is otherwise, so there is no all-or-nothing fallback. The encoder (zlib-rs 0.6.8) is part of the stored format: its version is pinned, and a golden test guards its output. Any ZIP archive is stored this way, because the format of a file does not decide how it is stored.
 - **Saved caches cost more than the design.** Checkout must be byte-exact, so the evaluated bodies and the picture that SolidCraft saves in each file are stored too. They are 94% to 99% of the store ([benchmarks](benchmarks.md#solidcraft-archives)).

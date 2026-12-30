@@ -68,6 +68,7 @@ dependencies = [
  "antara-core",
  "antara-kicad",
  "antara-solidcraft",
+ "antara-step",
  "clap",
  "serde_json",
  "similar",
@@ -102,6 +103,14 @@ dependencies = [
  "antara-core",
  "blake3",
  "serde_json",
+]
+
+[[package]]
+name = "antara-step"
+version = "0.0.0"
+dependencies = [
+ "antara-core",
+ "blake3",
 ]
 
 [[package]]

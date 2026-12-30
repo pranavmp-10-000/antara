@@ -15,6 +15,8 @@ cargo run -p antara-cli -- --version
 cargo test --workspace
 ```
 
+For Ubuntu 22.04 or newer on amd64, every push to `main` also builds a package: open the latest run of [Debian package](https://github.com/pranavmp-10-000/antara/actions/workflows/deb.yml), download `antara-deb-amd64`, unpack it and run `sudo apt install ./antara_*_amd64.deb`. `scripts/deb.sh` builds the same package with Docker.
+
 ## Use
 
 ```sh

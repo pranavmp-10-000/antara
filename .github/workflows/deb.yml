@@ -1,0 +1,29 @@
+name: Debian package
+
+on:
+  push:
+    branches: [main]
+  # Only to check changes of the packaging itself.
+  pull_request:
+    paths: [.github/workflows/deb.yml, docker/deb.sh, scripts/deb.sh]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deb-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/deb.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: antara-deb-amd64
+          path: target/deb/*.deb
+          if-no-files-found: error

@@ -9,7 +9,7 @@ use antara_core::change::{Class, Record};
 use antara_core::driver::{self, Driver, Source};
 use antara_core::repo::Snapshot;
 use antara_core::{Error, Repo, Result, is_under};
-use antara_kicad::KiCad;
+use antara_kicad::{KiCad, sheet_nets};
 use antara_solidcraft::SolidCraft;
 use antara_step::Step;
 use clap::{Args, ValueEnum};
@@ -145,10 +145,20 @@ pub fn is_net(r: &Record, name: &str) -> bool {
 }
 
 impl Filter {
-    /// Removes records that were not asked for.
+    /// Removes records that were not asked for. Net changes are listed under
+    /// the root of a design, but also belong to the sheets that made them.
     fn apply(&self, records: &mut Vec<Record>, files: &[String]) {
+        let asked = |r: &Record| files.is_empty() || files.iter().any(|f| is_under(&r.file, f));
+        let nets: BTreeSet<(String, String)> = records
+            .iter()
+            .filter(|r| asked(r))
+            .filter_map(sheet_nets)
+            .flat_map(|(root, nets)| nets.iter().map(|n| (root.to_owned(), n.clone())))
+            .collect();
+        let made =
+            |r: &Record| r.object_kind == "net" && nets.contains(&(r.file.clone(), r.name.clone()));
         records.retain(|r| {
-            (files.is_empty() || files.iter().any(|f| is_under(&r.file, f)))
+            (asked(r) || made(r))
                 && ((self.item.is_empty() && self.net.is_empty())
                     || self.item.iter().any(|name| is_about(r, name))
                     || self.net.iter().any(|name| is_net(r, name)))

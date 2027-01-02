@@ -7,6 +7,7 @@ use antara_core::change::{Class, Field, Kind, Record};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
+use antara_kicad::sheet_nets;
 use antara_solidcraft::UNKNOWN;
 use antara_step::{SHAPE, UNCHANGED};
 
@@ -176,6 +177,7 @@ fn visible(r: &Record, shown: &BTreeSet<Class>) -> bool {
 pub fn label(r: &Record) -> String {
     let name = line(&r.name);
     match r.object_kind.as_str() {
+        "design" if sheet_nets(r).is_some() => "nets".into(),
         "symbol" | "part" | "footprint" | "drawing" | "page" | "design" | "board" => name,
         "geometry" => "geometry".into(),
         "dimension" if !r.about.is_empty() => format!("dimension {name} of {}", line(&r.about[0])),
@@ -198,6 +200,9 @@ fn count(n: usize, kind: &str) -> String {
 
 /// What a record says about its object, for people.
 pub fn sentence(r: &Record) -> String {
+    if let Some((root, nets)) = sheet_nets(r) {
+        return format!("{} changed in {}", nets.len(), line(root));
+    }
     let show = |f: &Option<Field>| f.as_ref().map(|f| value(f, true));
     let (old, new) = (show(&r.old), show(&r.new));
     let field = line(r.field.as_deref().unwrap_or_default());
@@ -447,6 +452,9 @@ pub fn word(s: &str) -> String {
 
 /// One record as a line for agents.
 pub fn compact_record(r: &Record) -> String {
+    if let Some((root, nets)) = sheet_nets(r) {
+        return format!("~ nets {} in {}", nets.len(), word(root));
+    }
     let sign = match r.kind {
         Kind::Add => '+',
         Kind::Delete => '-',
@@ -555,7 +563,7 @@ pub fn compact(records: &[Record], shown: &BTreeSet<Class>, title: &str) -> Vec<
 pub fn summary(records: &[&Record]) -> String {
     let mut kinds: BTreeMap<(Class, &str), BTreeSet<&str>> = BTreeMap::new();
     for r in records.iter().filter(|r| r.object_kind != "file") {
-        if r.class <= Class::Placement {
+        if r.class <= Class::Placement && sheet_nets(r).is_none() {
             kinds
                 .entry((r.class, &r.object_kind))
                 .or_default()
@@ -570,6 +578,9 @@ pub fn summary(records: &[&Record]) -> String {
             ""
         };
         words.push(format!("{}{what}", count(objects.len(), kind)));
+    }
+    for (root, nets) in records.iter().filter_map(|r| sheet_nets(r)) {
+        words.push(format!("{} of {}", count(nets.len(), "net"), line(root)));
     }
     if let Some(r) = records
         .iter()

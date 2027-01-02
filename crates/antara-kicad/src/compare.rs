@@ -9,7 +9,7 @@ use antara_core::driver::{Diff, Source};
 use antara_core::model::{self, Object, natural};
 
 use crate::netlist::{Design, Net, Pin, derive, unescape};
-use crate::project::{Cache, SCHEMATIC, Schematics, pairs};
+use crate::project::{Cache, SCHEMATIC, Schematics, pairs, project_text};
 use crate::schematic::{LibSymbol, Sheet, SubSheet, Symbol};
 
 /// A value that is compared but means nothing to a reader.
@@ -94,14 +94,133 @@ pub fn schematics(old: &Source, new: &Source, changed: &[&str], cache: &Cache) -
             diff.records
                 .push(design("not compared", &format!("{why} cannot be read")));
         } else {
-            let (a, b) = (
+            let (was, now) = (
                 a.map(derive).unwrap_or_default(),
                 b.map(derive).unwrap_or_default(),
             );
-            nets(root, &a, &b, &mut diff.records);
+            let mut found = Vec::new();
+            nets(root, &was, &now, &mut found);
+            if let (Some(a), Some(b)) = (a, b) {
+                let edited = changed.iter().copied().filter(part).collect();
+                let edit = Edit {
+                    old: (project_text(old, a.root())?, &before, a, &was),
+                    new: (project_text(new, b.root())?, &after, b, &now),
+                    edited,
+                };
+                diff.records.extend(edit.by_sheet(&found));
+            }
+            diff.records.extend(found);
         }
     }
     Ok(diff)
+}
+
+/// Field of the record that tells which nets of a design a sheet changed.
+const NETS: &str = "nets";
+
+/// If a record says that an edit of a sheet changed nets of the design around
+/// it: the root file, under which those changes are listed, and their names.
+pub fn sheet_nets(r: &Record) -> Option<(&str, &[String])> {
+    match &r.new {
+        Some(Field::List(names)) if r.kind == Kind::Derived && r.object_kind == "design" => {
+            (r.field.as_deref() == Some(NETS)).then_some((&r.name, names))
+        }
+        _ => None,
+    }
+}
+
+/// A design with its project file, the schematics around it, and its nets.
+type Side<'a> = (Option<String>, &'a Schematics, &'a Design, &'a [Net]);
+
+/// A design before and after some of its files changed.
+struct Edit<'a> {
+    old: Side<'a>,
+    new: Side<'a>,
+    /// Files of the design that changed, the project file included.
+    edited: Vec<&'a str>,
+}
+
+impl Edit<'_> {
+    /// Net changes are listed under the root. This says for each edited sheet
+    /// below it which of them, `found`, the sheet took part in.
+    fn by_sheet(&self, found: &[Record]) -> Vec<Record> {
+        // New automatic names are no change.
+        let found: Vec<&Record> = found
+            .iter()
+            .filter(|r| r.class == Class::Functional)
+            .collect();
+        let (a, b) = (self.old.2, self.new.2);
+        let sheets = self.edited.iter().copied().filter(|path| {
+            let both = a.sheets.contains_key(*path) && b.sheets.contains_key(*path);
+            both && *path != a.root() && *path != b.root()
+        });
+        let sheets: Vec<&str> = sheets.collect();
+        if found.is_empty() || sheets.is_empty() {
+            return vec![];
+        }
+        // For each sheet, which of `found` it took part in.
+        let mut mine = vec![BTreeSet::new(); sheets.len()];
+        if self.edited.len() == 1 {
+            mine[0].extend(0..found.len());
+        } else {
+            // What changes when the edit of one sheet is taken back? If two
+            // sheets made the same connection, nothing does; then it shows in
+            // making only that edit.
+            for take_back in [true, false] {
+                // Each sheet takes a pass over the whole design.
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let share = sheets.len().div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (sheets, mine) in sheets.chunks(share).zip(mine.chunks_mut(share)) {
+                        let found = &found;
+                        scope.spawn(move || {
+                            for (path, mine) in sheets.iter().zip(mine) {
+                                let touched = self.alone(path, take_back);
+                                let hit = |r: &Record| ids(r).any(|id| touched.contains(id));
+                                mine.extend((0..found.len()).filter(|i| hit(found[*i])));
+                            }
+                        });
+                    }
+                });
+                let explained: BTreeSet<&usize> = mine.iter().flatten().collect();
+                if explained.len() == found.len() {
+                    break;
+                }
+            }
+        }
+        let root = b.root();
+        let record = |(path, mine): (&&str, BTreeSet<usize>)| {
+            let mut names: Vec<String> = mine.iter().map(|i| found[*i].name.clone()).collect();
+            names.sort_by_key(|n| natural(n));
+            names.dedup();
+            let (id, class) = (format!("nets:{root}"), Class::Functional);
+            let record = Record::new(Kind::Derived, class, path, &id, "design", root);
+            (!names.is_empty()).then(|| record.with(NETS, None, Some(Field::List(names))))
+        };
+        sheets.iter().zip(mine).filter_map(record).collect()
+    }
+
+    /// The nets that differ when only the edit of `path` is taken back, or
+    /// when it is the only one made.
+    fn alone(&self, path: &str, take_back: bool) -> BTreeSet<String> {
+        let (from, other) = if take_back {
+            (&self.new, &self.old)
+        } else {
+            (&self.old, &self.new)
+        };
+        let (project, all, design, nets_of) = from;
+        let sheet = &other.2.sheets[path];
+        let swapped = derive(&all.design_with(project.as_deref(), design.root(), path, sheet));
+        let mut out = Vec::new();
+        nets(design.root(), nets_of, &swapped, &mut out);
+        let real = out.iter().filter(|r| r.class == Class::Functional);
+        real.flat_map(ids).map(str::to_owned).collect()
+    }
+}
+
+/// Identities of a net on both sides.
+fn ids(r: &Record) -> impl Iterator<Item = &str> {
+    std::iter::once(r.object.as_str()).chain(r.old_object.as_deref())
 }
 
 /// Roots whose nets and parts cannot be compared, with the file to blame.

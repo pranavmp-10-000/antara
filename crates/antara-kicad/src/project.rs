@@ -82,8 +82,7 @@ impl Schematics {
         }
         let mut designs = BTreeMap::new();
         let load = |root: &String| -> Result<Design> {
-            let project = root.strip_suffix(SCHEMATIC).unwrap_or(root);
-            let project = source.text(&format!("{project}.kicad_pro"))?;
+            let project = project_text(source, root)?;
             Ok(Design::load(root, project.as_deref(), &mut |path| {
                 sheets.get(path).cloned()
             }))
@@ -106,6 +105,24 @@ impl Schematics {
             sheets,
             designs,
             failed,
+        })
+    }
+
+    /// The design below `root` as it would be with another version of the
+    /// file `path`. `project` is the text of its project file.
+    pub(crate) fn design_with(
+        &self,
+        project: Option<&str>,
+        root: &str,
+        path: &str,
+        sheet: &Arc<Sheet>,
+    ) -> Design {
+        Design::load(root, project, &mut |p| {
+            if p == path {
+                Some(sheet.clone())
+            } else {
+                self.sheets.get(p).cloned()
+            }
         })
     }
 
@@ -133,6 +150,12 @@ impl Schematics {
         let (value, footprint) = found.unwrap_or(own);
         (names.join(", "), value.into(), footprint.into())
     }
+}
+
+/// The project file that belongs to a root schematic.
+pub(crate) fn project_text(source: &Source, root: &str) -> Result<Option<String>> {
+    let project = root.strip_suffix(SCHEMATIC).unwrap_or(root);
+    source.text(&format!("{project}.kicad_pro"))
 }
 
 /// Which designs of two snapshots to compare with each other.

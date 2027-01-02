@@ -16,7 +16,7 @@ use antara_core::Result;
 use antara_core::driver::{Diff, Driver, Source};
 use antara_core::model::Object;
 
-pub use compare::{BomDiff, bom};
+pub use compare::{BomDiff, bom, sheet_nets};
 pub use compare_board::BOARD;
 pub use project::SCHEMATIC;
 
@@ -35,7 +35,7 @@ impl KiCad {
 
 impl Driver for KiCad {
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn handles(&self, path: &str) -> bool {

@@ -5,11 +5,11 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use antara_core::change::{Class, Record};
+use antara_core::change::{Class, Kind, Record};
 use antara_core::driver::{self, Driver, Source};
 use antara_core::repo::Snapshot;
 use antara_core::{Error, Repo, Result, is_under};
-use antara_kicad::KiCad;
+use antara_kicad::{KiCad, sheet_nets};
 use antara_solidcraft::SolidCraft;
 use antara_step::Step;
 use clap::{Args, ValueEnum};
@@ -144,11 +144,51 @@ pub fn is_net(r: &Record, name: &str) -> bool {
         && (same(&r.name) || r.old_name.as_deref().is_some_and(same))
 }
 
+/// Root file and name of each net that the edits of some sheets changed.
+pub type Nets = BTreeSet<(String, String)>;
+
+/// The nets that the files which `asked` accepts changed. They are listed
+/// under the root of their design.
+pub fn nets_made(records: &[Record], asked: &dyn Fn(&Record) -> bool) -> Nets {
+    let made = records.iter().filter(|r| asked(r)).filter_map(sheet_nets);
+    let mut nets: Nets = made
+        .flat_map(|(root, nets)| nets.iter().map(|n| (root.to_owned(), n.clone())))
+        .collect();
+    // A sheet that came or went has no such record, but its parts are known.
+    let whole: BTreeSet<&str> = records
+        .iter()
+        .filter(|r| r.object_kind == "file" && matches!(r.kind, Kind::Add | Kind::Delete))
+        .map(|r| r.file.as_str())
+        .collect();
+    let parts: BTreeSet<&str> = records
+        .iter()
+        .filter(|r| asked(r) && r.object_kind == "symbol" && whole.contains(r.file.as_str()))
+        .map(|r| r.object.as_str())
+        .collect();
+    let came = records.iter().filter(|r| {
+        // New automatic names are no change.
+        r.object_kind == "net"
+            && r.class == Class::Functional
+            && r.about.iter().any(|id| parts.contains(id.as_str()))
+    });
+    nets.extend(came.map(|r| (r.file.clone(), r.name.clone())));
+    nets
+}
+
+/// Whether a record is about one of these nets.
+pub fn is_made(r: &Record, nets: &Nets) -> bool {
+    r.object_kind == "net" && nets.contains(&(r.file.clone(), r.name.clone()))
+}
+
 impl Filter {
-    /// Removes records that were not asked for.
+    /// Removes records that were not asked for. Net changes are listed under
+    /// the root of a design, but also belong to the sheets that made them.
     fn apply(&self, records: &mut Vec<Record>, files: &[String]) {
+        let asked = |r: &Record| files.is_empty() || files.iter().any(|f| is_under(&r.file, f));
+        let nets = nets_made(records, &asked);
+        let made = |r: &Record| is_made(r, &nets);
         records.retain(|r| {
-            (files.is_empty() || files.iter().any(|f| is_under(&r.file, f)))
+            (asked(r) || made(r))
                 && ((self.item.is_empty() && self.net.is_empty())
                     || self.item.iter().any(|name| is_about(r, name))
                     || self.net.iter().any(|name| is_net(r, name)))

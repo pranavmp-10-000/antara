@@ -1,6 +1,6 @@
 //! `log --item`, `log --net` and `blame`: the history of one object.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -13,7 +13,7 @@ use clap::Args;
 use serde_json::{Value, json};
 
 use crate::commands::title;
-use crate::design::{Paths, drivers};
+use crate::design::{Paths, drivers, is_made, nets_made, schematic_roots};
 use crate::render::{self, Format, Output, compact_record, label, sentence, word};
 use crate::text::{line, time};
 
@@ -60,11 +60,26 @@ pub fn log(
     let start = repo.resolve(rev)?;
     let snapshot = repo.snapshot_commit(Some(&start))?;
     let source = Source::new(repo, &snapshot);
+    let within = |path: &str| limits.path.as_ref().is_none_or(|p| is_under(path, p));
+    // Roots of designs of which only lower sheets were asked for. They list
+    // the nets of those sheets.
+    let mut roots = BTreeSet::new();
+    if limits.path.is_some() {
+        let designs = schematic_roots(repo, &snapshot)?.into_iter();
+        let above =
+            designs.filter(|(root, sheets)| !within(root) && sheets.iter().any(|s| within(s)));
+        roots.extend(above.map(|(root, _)| root));
+    }
     for path in source.paths() {
-        let wanted = limits.path.as_ref().is_none_or(|p| is_under(path, p));
-        for driver in drivers().iter().filter(|d| wanted && d.handles(path)) {
+        let (own, root) = (within(path), roots.contains(path));
+        for driver in drivers()
+            .iter()
+            .filter(|d| (own || root) && d.handles(path))
+        {
             for object in driver.objects(&source, path)? {
-                trace.seed(path, &object);
+                if own || object.kind == "net" {
+                    trace.seed(path, &object);
+                }
             }
         }
     }
@@ -74,9 +89,15 @@ pub fn log(
             break;
         }
         let mut records = history::records(repo, &drivers(), &hash)?;
-        records.retain(|r| limits.path.as_ref().is_none_or(|p| is_under(&r.file, p)));
+        let asked = |r: &Record| within(&r.file);
+        let nets = nets_made(&records, &asked);
+        roots.extend(nets.iter().map(|(root, _)| root.clone()));
+        // Follow a net through what other sheets did to it, but do not show that.
+        records.retain(|r| asked(r) || (r.object_kind == "net" && roots.contains(&r.file)));
         let mut picked = trace.step(&records);
-        picked.retain(|r| limits.all || r.class <= Class::Placement);
+        picked.retain(|r| {
+            (asked(r) || is_made(r, &nets)) && (limits.all || r.class <= Class::Placement)
+        });
         if !picked.is_empty() {
             found.push((hash, commit, picked));
         }

@@ -299,15 +299,206 @@ fn nets_of_a_hierarchy() {
     for net in ["net /BUS5", "net /BUS9"] {
         assert!(diff.contains(net), "{net}: {diff}");
     }
+    let child = "hw/child.kicad_sch\n  nets  3 changed in hw/probe.kicad_sch\n  (1 cosmetic";
+    assert!(diff.starts_with(child), "{diff}");
+    let status = s.ok(&["status"]);
+    for words in [
+        "M hw/child.kicad_sch  (3 nets of hw/probe.kicad_sch)\n",
+        "hw/probe.kicad_sch as a whole: 3 nets\n",
+    ] {
+        assert!(status.contains(words), "{words}: {status}");
+    }
+    // Asking for the sheet alone must not lose what its edit did.
+    assert_eq!(s.ok(&["diff", "--file", "hw/child.kicad_sch"]), diff);
+    let only = ["diff", "--class", "functional", "--file"];
+    let functional = s.ok(&[&only[..], &["hw/child.kicad_sch"]].concat());
+    assert!(functional.contains("net /BUS5"), "{functional}");
+    let compact = s.ok(&["diff", "--agent", "--file", "hw/child.kicad_sch"]);
     assert!(
-        diff.starts_with("hw/child.kicad_sch\n  (1 cosmetic"),
-        "{diff}"
+        compact.contains("\n~ nets 3 in hw/probe.kicad_sch\n"),
+        "{compact}"
     );
+    let json = s.ok(&["diff", "--json", "--file", "hw/child.kicad_sch"]);
+    let json: Value = serde_json::from_str(&json).unwrap();
+    let records = json["records"].as_array().unwrap();
+    let nets = records.iter().find(|r| r["field"] == "nets").unwrap();
+    assert_eq!(nets["name"], "hw/probe.kicad_sch");
+    assert_eq!(nets["new"].as_array().unwrap().len(), 3);
+    s.commit("second");
+    assert!(s.ok(&["show"]).contains("nets  3 changed in "));
+}
+
+/// A root with the sheets a and b, each with two parts and a global label at
+/// either end.
+fn two_sheets() -> Sandbox {
+    let sheet = |name: &str, y: i32| {
+        format!(
+            "(sheet (at 50 {y}) (size 20 20) (uuid \"s-{name}\") \
+             (property \"Sheetname\" \"{name}\") (property \"Sheetfile\" \"{name}.kicad_sch\"))\n"
+        )
+    };
+    let root = format!(
+        "(kicad_sch (version 20250114) (uuid \"top\") (paper \"A4\")\n{}{})\n",
+        sheet("a", 20),
+        sheet("b", 60)
+    );
+    let s = Sandbox::new();
+    s.write("top.kicad_sch", root);
+    s.write("a.kicad_sch", sub_sheet("a", "A_IN", 22));
+    s.write("b.kicad_sch", sub_sheet("b", "B_IN", 22));
+    s.commit("first");
+    s
+}
+
+/// Sheet `id` with its first label called `label` and its second at column `out`.
+fn sub_sheet(id: &str, label: &'static str, out: i32) -> String {
+    let mut sch = pair();
+    sch.labels = vec![(label, 8, 10), ("OUT", out, 10)];
+    sch.text()
+        .replace("(label ", "(global_label ")
+        .replace("\"id-R", &format!("\"{id}-R"))
+        .replace("\"R12\"", &format!("\"R12{id}\""))
+        .replace("\"R13\"", &format!("\"R13{id}\""))
+}
+
+/// Only the sheets that took part in a net change are blamed for it.
+#[test]
+fn net_changes_are_told_apart_by_sheet() {
+    let s = two_sheets();
+    // One sheet renames a net; in the other a label moves along with a wire.
+    s.write("a.kicad_sch", sub_sheet("a", "A_NEW", 22));
+    let moved = sub_sheet("b", "B_IN", 24).replace(
+        "(wire ",
+        "(wire (pts (xy 27.94 12.70) (xy 30.48 12.70)) (uuid \"more\"))\n(wire ",
+    );
+    s.write("b.kicad_sch", &moved);
     let status = s.ok(&["status"]);
     assert!(
-        status.contains("hw/probe.kicad_sch as a whole: "),
+        status.contains("M a.kicad_sch  (1 net of top.kicad_sch)")
+            && status.contains("M b.kicad_sch  (only cosmetic)"),
         "{status}"
     );
+    let b = s.ok(&["diff", "--file", "b.kicad_sch"]);
+    assert!(!b.contains("net"), "{b}");
+
+    // Each sheet changes a net of its own, and shows only that one.
+    s.write("b.kicad_sch", sub_sheet("b", "B_NEW", 22));
+    let a = s.ok(&["diff", "--file", "a.kicad_sch"]);
+    assert!(a.contains("net A_NEW"), "{a}");
+    assert!(!a.contains("B_NEW"), "{a}");
+    let b = s.ok(&["diff", "--file", "b.kicad_sch"]);
+    assert!(b.contains("B_NEW") && !b.contains("A_NEW"), "{b}");
+}
+
+/// `log` limited to a sheet finds the net changes that the sheet made, and
+/// follows a net through changes that others made.
+#[test]
+fn log_of_a_net_in_a_child_sheet() {
+    let s = two_sheets();
+    let write = |id: &str, label: &'static str, out: i32| {
+        s.write(&format!("{id}.kicad_sch"), sub_sheet(id, label, out));
+    };
+    // Both sheets join SHARED, each in a commit of its own.
+    write("a", "SHARED", 22);
+    s.commit("a joins");
+    write("b", "SHARED", 22);
+    s.commit("b joins");
+    // Only the drawing of a changes here.
+    let text = sub_sheet("a", "SHARED", 22);
+    s.write(
+        "a.kicad_sch",
+        text.replace("(paper \"A4\")", "(paper \"A3\")"),
+    );
+    s.commit("a paper");
+    let titles = |args: &[&str]| -> Vec<String> {
+        let out = s.ok(&[&["log", "--json"], args].concat());
+        let json: Value = serde_json::from_str(&out).unwrap();
+        let commits = json["commits"].as_array().unwrap();
+        let title = |c: &Value| c["title"].as_str().unwrap().to_owned();
+        commits.iter().map(title).collect()
+    };
+    // It was called A_IN at first.
+    let all = ["b joins", "a joins", "first"];
+    assert_eq!(titles(&["--net", "SHARED"]), all);
+    assert_eq!(
+        titles(&["a.kicad_sch", "--net", "SHARED"]),
+        ["a joins", "first"]
+    );
+    assert_eq!(titles(&["b.kicad_sch", "--net", "SHARED"]), ["b joins"]);
+    // The part itself came first; then its net changed.
+    let item = ["a.kicad_sch", "--item", "R12a"];
+    assert_eq!(titles(&item), ["a joins", "first"]);
+    let text = s.ok(&["log", "a.kicad_sch", "--item", "R12a"]);
+    assert!(text.contains("net SHARED"), "{text}");
+    // A net that came with the sheet.
+    assert_eq!(
+        titles(&["b.kicad_sch", "--net", "B_IN"]),
+        ["b joins", "first"]
+    );
+}
+
+/// A sheet that is added or removed as a whole takes its net changes along.
+#[test]
+fn net_changes_of_sheets_that_come_and_go() {
+    let s = two_sheets();
+    let with_b = String::from_utf8(s.read("top.kicad_sch")).unwrap();
+    let sheet_b = s.read("b.kicad_sch");
+    let at = with_b.find("(sheet (at 50 60)").unwrap();
+    s.write("top.kicad_sch", format!("{})\n", &with_b[..at]));
+    std::fs::remove_file(s.path("b.kicad_sch")).unwrap();
+    let only_b = ["diff", "--file", "b.kicad_sch"];
+    let gone = s.ok(&only_b);
+    assert!(gone.contains("deleted with 2 symbols"), "{gone}");
+    assert!(
+        gone.contains("net B_IN") && gone.contains("net OUT"),
+        "{gone}"
+    );
+    // The other sheet did nothing.
+    let a = s.ok(&["diff", "--file", "a.kicad_sch"]);
+    assert!(!a.contains("net "), "{a}");
+    s.commit("b goes");
+
+    // `b` is in no design now, but its history is.
+    let log = |args: &[&str]| s.ok(&[&["log", "b.kicad_sch"], args].concat());
+    for args in [["--net", "OUT"], ["--item", "R13b"]] {
+        let out = log(&args);
+        assert!(out.contains("b goes") && out.contains("first"), "{out}");
+        assert_eq!(out.matches("net OUT").count(), 2, "{out}");
+    }
+
+    s.write("top.kicad_sch", with_b);
+    s.write("b.kicad_sch", sheet_b);
+    s.ok(&["add", "."]);
+    let came = s.ok(&only_b);
+    assert!(came.contains("added with 2 symbols"), "{came}");
+    assert!(
+        came.contains("net B_IN") && came.contains("net OUT"),
+        "{came}"
+    );
+}
+
+/// Two sheets connect the same nets, so taking back either edit changes nothing.
+#[test]
+fn a_net_change_made_twice_belongs_to_both_sheets() {
+    let s = two_sheets();
+    for id in ["a", "b"] {
+        // Ties the nets X and Y together.
+        let tie = "(global_label \"X\" (at 100 100 0) (uuid \"x\"))\n\
+                   (global_label \"Y\" (at 100 100 0) (uuid \"y\"))\n(wire ";
+        let name = if id == "a" { "X" } else { "Y" };
+        let text = sub_sheet(id, name, 22);
+        s.write(&format!("{id}.kicad_sch"), &text);
+        s.commit(id);
+        s.write(&format!("{id}.tied"), text.replacen("(wire ", tie, 1));
+    }
+    for id in ["a", "b"] {
+        s.write(&format!("{id}.kicad_sch"), s.read(&format!("{id}.tied")));
+    }
+    let status = s.ok(&["status"]);
+    for id in ["a", "b"] {
+        let words = format!("M {id}.kicad_sch  (2 nets of top.kicad_sch)");
+        assert!(status.contains(&words), "{words}: {status}");
+    }
 }
 
 fn fixture(name: &str) -> String {

@@ -34,7 +34,7 @@ All three starting formats are open. KiCad and SolidCraft carry stable object ID
 | [STEP](https://en.wikipedia.org/wiki/ISO_10303-21) (`.step`, `.stp`, ISO 10303-21) | Text: header plus `#N = ENTITY(...)` instances | No: `#N` numbers change on every save ([STEP Standards Explained](https://takuto-na.github.io/step-standards-explained/docs/persistent-ids)) | Assembly-tree diff, geometric diff; lock instead of merge |
 | [SolidCraft](https://github.com/tangency-labs/solidcraft) (`.sc`, legacy `.solidcraft`) | ZIP container, or plain JSON | Yes: feature IDs and persistent face names (`F2:top#[...]`) | Feature-timeline diff and merge; geometry diff via its CLI |
 
-**KiCad.** A schematic embeds the library symbols it uses (`lib_symbols`), so each file is self-contained. Hierarchical sheets live in separate files linked by UUID paths. Project-level files (`.kicad_pro` JSON, `sym-lib-table`, `fp-lib-table`) are small text. KiCad also writes noise Antara should ignore by default: `*-backups/`, `fp-info-cache`, `*.lck`, and the `.history` folder.
+**KiCad.** A schematic embeds the library symbols it uses (`lib_symbols`), so each file is self-contained. Hierarchical sheets live in separate files linked by UUID paths. Project-level files (`.kicad_pro` JSON, `sym-lib-table`, `fp-lib-table`) are small text. KiCad also writes noise Antara should ignore by default: `*-backups/`, `fp-info-cache`, `*.lck`, `*.kicad_prl` (view state of one user), and the `.history` folder.
 
 **STEP.** Antara must treat the bytes as authoritative but cannot use them for identity. Product structure (`PRODUCT`, `NEXT_ASSEMBLY_USAGE_OCCURRENCE`) gives a part and assembly tree that is stable enough to diff by name. Below that, comparison has to be geometric: volume, area, bounding box, centroid and a boolean difference of the solids.
 
@@ -104,7 +104,7 @@ The storage path stores exact bytes and syncs them; the driver path parses files
 
 **Packs and transfer.** Loose objects are grouped into pack files of about 256 MB with an index. Clone fetches commits, trees and blob manifests first; chunk data comes on demand when a file is checked out (partial clone by default). Remotes speak a simple HTTP protocol (“which of these hashes do you have?”) and can be backed by local disk or any S3-compatible bucket.
 
-**Working copy.** Like Jujutsu and Git with `fsmonitor`, Antara tracks file stat data to skip rehashing unchanged files. Default ignores cover KiCad backups, caches and lock files, and SolidCraft autosaves.
+**Working copy.** Like Jujutsu and Git with `fsmonitor`, Antara tracks file stat data to skip rehashing unchanged files. Default ignores cover KiCad backups, caches, lock files and view state, and SolidCraft autosaves.
 
 ## Core commands
 

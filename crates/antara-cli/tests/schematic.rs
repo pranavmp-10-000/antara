@@ -437,6 +437,46 @@ fn log_of_a_net_in_a_child_sheet() {
     );
 }
 
+/// A sheet that is added or removed as a whole takes its net changes along.
+#[test]
+fn net_changes_of_sheets_that_come_and_go() {
+    let s = two_sheets();
+    let with_b = String::from_utf8(s.read("top.kicad_sch")).unwrap();
+    let sheet_b = s.read("b.kicad_sch");
+    let at = with_b.find("(sheet (at 50 60)").unwrap();
+    s.write("top.kicad_sch", format!("{})\n", &with_b[..at]));
+    std::fs::remove_file(s.path("b.kicad_sch")).unwrap();
+    let only_b = ["diff", "--file", "b.kicad_sch"];
+    let gone = s.ok(&only_b);
+    assert!(gone.contains("deleted with 2 symbols"), "{gone}");
+    assert!(
+        gone.contains("net B_IN") && gone.contains("net OUT"),
+        "{gone}"
+    );
+    // The other sheet did nothing.
+    let a = s.ok(&["diff", "--file", "a.kicad_sch"]);
+    assert!(!a.contains("net "), "{a}");
+    s.commit("b goes");
+
+    // `b` is in no design now, but its history is.
+    let log = |args: &[&str]| s.ok(&[&["log", "b.kicad_sch"], args].concat());
+    for args in [["--net", "OUT"], ["--item", "R13b"]] {
+        let out = log(&args);
+        assert!(out.contains("b goes") && out.contains("first"), "{out}");
+        assert_eq!(out.matches("net OUT").count(), 2, "{out}");
+    }
+
+    s.write("top.kicad_sch", with_b);
+    s.write("b.kicad_sch", sheet_b);
+    s.ok(&["add", "."]);
+    let came = s.ok(&only_b);
+    assert!(came.contains("added with 2 symbols"), "{came}");
+    assert!(
+        came.contains("net B_IN") && came.contains("net OUT"),
+        "{came}"
+    );
+}
+
 /// Two sheets connect the same nets, so taking back either edit changes nothing.
 #[test]
 fn a_net_change_made_twice_belongs_to_both_sheets() {

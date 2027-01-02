@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::PathBuf;
 
-use antara_core::change::{Class, Field, Kind, Record};
+use antara_core::change::{Class, Field, Record};
 use antara_core::driver::Source;
 use antara_core::history::{self, Blame, Trace};
 use antara_core::object::Commit;
@@ -92,23 +92,11 @@ pub fn log(
         let asked = |r: &Record| within(&r.file);
         let nets = nets_made(&records, &asked);
         roots.extend(nets.iter().map(|(root, _)| root.clone()));
-        // Parts of sheets that came or went here, and with them their nets.
-        let whole: BTreeSet<&str> = records
-            .iter()
-            .filter(|r| r.object_kind == "file" && matches!(r.kind, Kind::Add | Kind::Delete))
-            .map(|r| r.file.as_str())
-            .collect();
-        let parts: BTreeSet<String> = records
-            .iter()
-            .filter(|r| asked(r) && r.object_kind == "symbol" && whole.contains(r.file.as_str()))
-            .map(|r| r.object.clone())
-            .collect();
         // Follow a net through what other sheets did to it, but do not show that.
         records.retain(|r| asked(r) || (r.object_kind == "net" && roots.contains(&r.file)));
         let mut picked = trace.step(&records);
         picked.retain(|r| {
-            let came = r.object_kind == "net" && r.about.iter().any(|id| parts.contains(id));
-            (asked(r) || is_made(r, &nets) || came) && (limits.all || r.class <= Class::Placement)
+            (asked(r) || is_made(r, &nets)) && (limits.all || r.class <= Class::Placement)
         });
         if !picked.is_empty() {
             found.push((hash, commit, picked));

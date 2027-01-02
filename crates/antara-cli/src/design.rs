@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use antara_core::change::{Class, Record};
+use antara_core::change::{Class, Kind, Record};
 use antara_core::driver::{self, Driver, Source};
 use antara_core::repo::Snapshot;
 use antara_core::{Error, Repo, Result, is_under};
@@ -151,8 +151,28 @@ pub type Nets = BTreeSet<(String, String)>;
 /// under the root of their design.
 pub fn nets_made(records: &[Record], asked: &dyn Fn(&Record) -> bool) -> Nets {
     let made = records.iter().filter(|r| asked(r)).filter_map(sheet_nets);
-    made.flat_map(|(root, nets)| nets.iter().map(|n| (root.to_owned(), n.clone())))
-        .collect()
+    let mut nets: Nets = made
+        .flat_map(|(root, nets)| nets.iter().map(|n| (root.to_owned(), n.clone())))
+        .collect();
+    // A sheet that came or went has no such record, but its parts are known.
+    let whole: BTreeSet<&str> = records
+        .iter()
+        .filter(|r| r.object_kind == "file" && matches!(r.kind, Kind::Add | Kind::Delete))
+        .map(|r| r.file.as_str())
+        .collect();
+    let parts: BTreeSet<&str> = records
+        .iter()
+        .filter(|r| asked(r) && r.object_kind == "symbol" && whole.contains(r.file.as_str()))
+        .map(|r| r.object.as_str())
+        .collect();
+    let came = records.iter().filter(|r| {
+        // New automatic names are no change.
+        r.object_kind == "net"
+            && r.class == Class::Functional
+            && r.about.iter().any(|id| parts.contains(id.as_str()))
+    });
+    nets.extend(came.map(|r| (r.file.clone(), r.name.clone())));
+    nets
 }
 
 /// Whether a record is about one of these nets.

@@ -390,6 +390,53 @@ fn net_changes_are_told_apart_by_sheet() {
     assert!(b.contains("B_NEW") && !b.contains("A_NEW"), "{b}");
 }
 
+/// `log` limited to a sheet finds the net changes that the sheet made, and
+/// follows a net through changes that others made.
+#[test]
+fn log_of_a_net_in_a_child_sheet() {
+    let s = two_sheets();
+    let write = |id: &str, label: &'static str, out: i32| {
+        s.write(&format!("{id}.kicad_sch"), sub_sheet(id, label, out));
+    };
+    // Both sheets join SHARED, each in a commit of its own.
+    write("a", "SHARED", 22);
+    s.commit("a joins");
+    write("b", "SHARED", 22);
+    s.commit("b joins");
+    // Only the drawing of a changes here.
+    let text = sub_sheet("a", "SHARED", 22);
+    s.write(
+        "a.kicad_sch",
+        text.replace("(paper \"A4\")", "(paper \"A3\")"),
+    );
+    s.commit("a paper");
+    let titles = |args: &[&str]| -> Vec<String> {
+        let out = s.ok(&[&["log", "--json"], args].concat());
+        let json: Value = serde_json::from_str(&out).unwrap();
+        let commits = json["commits"].as_array().unwrap();
+        let title = |c: &Value| c["title"].as_str().unwrap().to_owned();
+        commits.iter().map(title).collect()
+    };
+    // It was called A_IN at first.
+    let all = ["b joins", "a joins", "first"];
+    assert_eq!(titles(&["--net", "SHARED"]), all);
+    assert_eq!(
+        titles(&["a.kicad_sch", "--net", "SHARED"]),
+        ["a joins", "first"]
+    );
+    assert_eq!(titles(&["b.kicad_sch", "--net", "SHARED"]), ["b joins"]);
+    // The part itself came first; then its net changed.
+    let item = ["a.kicad_sch", "--item", "R12a"];
+    assert_eq!(titles(&item), ["a joins", "first"]);
+    let text = s.ok(&["log", "a.kicad_sch", "--item", "R12a"]);
+    assert!(text.contains("net SHARED"), "{text}");
+    // A net that came with the sheet.
+    assert_eq!(
+        titles(&["b.kicad_sch", "--net", "B_IN"]),
+        ["b joins", "first"]
+    );
+}
+
 /// Two sheets connect the same nets, so taking back either edit changes nothing.
 #[test]
 fn a_net_change_made_twice_belongs_to_both_sheets() {

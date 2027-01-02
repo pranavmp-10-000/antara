@@ -144,19 +144,29 @@ pub fn is_net(r: &Record, name: &str) -> bool {
         && (same(&r.name) || r.old_name.as_deref().is_some_and(same))
 }
 
+/// Root file and name of each net that the edits of some sheets changed.
+pub type Nets = BTreeSet<(String, String)>;
+
+/// The nets that the files which `asked` accepts changed. They are listed
+/// under the root of their design.
+pub fn nets_made(records: &[Record], asked: &dyn Fn(&Record) -> bool) -> Nets {
+    let made = records.iter().filter(|r| asked(r)).filter_map(sheet_nets);
+    made.flat_map(|(root, nets)| nets.iter().map(|n| (root.to_owned(), n.clone())))
+        .collect()
+}
+
+/// Whether a record is about one of these nets.
+pub fn is_made(r: &Record, nets: &Nets) -> bool {
+    r.object_kind == "net" && nets.contains(&(r.file.clone(), r.name.clone()))
+}
+
 impl Filter {
     /// Removes records that were not asked for. Net changes are listed under
     /// the root of a design, but also belong to the sheets that made them.
     fn apply(&self, records: &mut Vec<Record>, files: &[String]) {
         let asked = |r: &Record| files.is_empty() || files.iter().any(|f| is_under(&r.file, f));
-        let nets: BTreeSet<(String, String)> = records
-            .iter()
-            .filter(|r| asked(r))
-            .filter_map(sheet_nets)
-            .flat_map(|(root, nets)| nets.iter().map(|n| (root.to_owned(), n.clone())))
-            .collect();
-        let made =
-            |r: &Record| r.object_kind == "net" && nets.contains(&(r.file.clone(), r.name.clone()));
+        let nets = nets_made(records, &asked);
+        let made = |r: &Record| is_made(r, &nets);
         records.retain(|r| {
             (asked(r) || made(r))
                 && ((self.item.is_empty() && self.net.is_empty())

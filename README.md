@@ -58,7 +58,9 @@ antara unlock frame.step     # --force for a lock of someone else
 
 Locks are local to a repository until remotes exist: they help people, scripts and agents that share one working copy. The owner is `ANTARA_AUTHOR`.
 
-KiCad backups, caches and lock files are ignored by default. Add your own patterns to `.antaraignore`, in `.gitignore` syntax.
+KiCad backups, caches, lock files and per-user view state (`*.kicad_prl`) are ignored by default. Add your own patterns to `.antaraignore`, in `.gitignore` syntax; `!pattern` includes files that are ignored by default.
+
+A file that is already tracked stays tracked. To stop tracking a `.kicad_prl` file, delete it and commit that; KiCad writes a new one, which is then ignored. Before you switch to an older commit that still tracks the file, delete it again: `switch` does not overwrite it, although `status` does not list it.
 
 ## Documentation
 

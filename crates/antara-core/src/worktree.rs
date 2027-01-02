@@ -22,6 +22,8 @@ const DEFAULT_IGNORES: &[&str] = &[
     "*.lck",
     ".history/",
     "_autosave-*",
+    // KiCad: view state of one user, rewritten when a project is closed.
+    "*.kicad_prl",
     // SolidCraft: previous version, left by every save.
     "*.bak",
 ];

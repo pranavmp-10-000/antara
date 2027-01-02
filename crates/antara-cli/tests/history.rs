@@ -169,6 +169,7 @@ fn ignores_tool_noise() {
     s.write("fp-info-cache", "");
     s.write("~board.kicad_pcb.lck", "");
     s.write("sub/part.sc.bak", "");
+    s.write("sub/board.kicad_prl", "{}");
     s.write("notes.tmp", "");
     s.write("keep.kicad_pcb", "");
     s.write(".antaraignore", "*.tmp\n");
@@ -419,6 +420,23 @@ fn tracked_files_in_an_ignored_directory_stay_tracked() {
         status.contains("M out/f") && !status.contains("out/g"),
         "{status}"
     );
+}
+
+/// Repositories from before `*.kicad_prl` was ignored may hold one.
+#[test]
+fn a_tracked_view_state_file_stays_tracked() {
+    let s = Sandbox::new();
+    s.write("a.kicad_prl", "1");
+    s.ok(&["add", "--force", "a.kicad_prl"]);
+    s.commit("first");
+    s.write("a.kicad_prl", "2");
+    assert!(s.ok(&["status"]).contains("M a.kicad_prl"));
+    s.commit("second");
+    // Committing its deletion stops that, also when KiCad writes it again.
+    std::fs::remove_file(s.path("a.kicad_prl")).unwrap();
+    s.commit("third");
+    s.write("a.kicad_prl", "3");
+    assert!(s.ok(&["status"]).contains("Nothing to commit"));
 }
 
 #[test]

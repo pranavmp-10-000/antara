@@ -219,7 +219,9 @@ fn project_files_and_rules() {
         "b.kicad_dru",
         "(version 1)\n# note\n(rule \"HV\" (constraint clearance (min 1mm)))\n",
     );
+    // Ignored by default, but older repositories may track one.
     s.write("b.kicad_prl", "{}");
+    s.ok(&["add", "--force", "b.kicad_prl"]);
     s.commit("first");
     s.write("b.kicad_pro", project("0.25", "y").replace("0.1,", "0.12,"));
     s.write(

@@ -33,10 +33,10 @@ pub fn run(cli: Cli) -> Result<(String, ExitCode)> {
         } else {
             "Already have"
         };
-        return Ok((
-            format!("{what} an Antara repository in {}\n", path.display()),
-            code,
-        ));
+        // The full path shows when this ran in the wrong directory.
+        let path = path.canonicalize().map_err(Error::io(&path))?;
+        let path = line(&path.display().to_string());
+        return Ok((format!("{what} an Antara repository in {path}\n"), code));
     }
     let repo = Repo::discover(&cwd)?;
     let paths = |paths: &[PathBuf]| -> Result<Vec<String>> {
